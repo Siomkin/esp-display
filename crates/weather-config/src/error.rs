@@ -74,6 +74,17 @@ pub enum ConfigError {
     },
     /// `mqtt.broker_uri` did not satisfy `weather_core::mqtt::parse_broker_uri`.
     InvalidBrokerUri(UriError),
+    /// A configuration string violated field-specific syntax or hardware constraints
+    /// (for example WPA2-PSK passphrase rules, embedded NUL bytes, or MQTT topic wildcards).
+    ///
+    /// Intentionally stores only the field name and a static reason string — never the
+    /// field value — so secrets cannot leak into error messages or debug output.
+    InvalidField {
+        /// Dotted configuration field name (e.g. `"wifi.password"` or `"topics.temp_outside"`).
+        field: &'static str,
+        /// Human-readable constraint violated by the field.
+        reason: &'static str,
+    },
     /// An integer configuration setting fell outside its permitted inclusive range.
     OutOfRange {
         /// Dotted configuration field name.
@@ -140,6 +151,7 @@ impl fmt::Display for ConfigError {
                 "encoded MQTT CONNECT packet ({actual_bytes} bytes) exceeds firmware buffer limit of {max_bytes} bytes; shorten `mqtt.username`, `mqtt.password`, or `mqtt.client_id`"
             ),
             Self::InvalidBrokerUri(err) => write!(f, "invalid `mqtt.broker_uri`: {err}"),
+            Self::InvalidField { field, reason } => write!(f, "invalid `{field}`: {reason}"),
             Self::OutOfRange {
                 field,
                 value,
@@ -163,6 +175,7 @@ impl Error for ConfigError {
             | Self::EmptyField { .. }
             | Self::FieldTooLong { .. }
             | Self::ConnectPacketTooLarge { .. }
+            | Self::InvalidField { .. }
             | Self::OutOfRange { .. } => None,
         }
     }

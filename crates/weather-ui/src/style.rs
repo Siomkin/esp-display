@@ -5,12 +5,14 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
 use u8g2_fonts::types::{HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::{FontRenderer, fonts};
+use weather_core::clock::{DATE_PLACEHOLDER, TIME_PLACEHOLDER};
 use weather_core::layout::{
     ALL_REGIONS, ANCHOR_DATE, ANCHOR_HUMIDITY, ANCHOR_ILLUMINANCE, ANCHOR_TEMP_IN, ANCHOR_TEMP_OUT,
     ANCHOR_TIME, Anchor, REGION_DATE, REGION_HUMIDITY, REGION_ILLUMINANCE, REGION_TEMP_IN,
     REGION_TEMP_OUT, REGION_TIME, REGION_TREND, RegionRect, SCRATCH_PIXELS, TEXT_REGIONS,
     TREND_STRIP_COUNT, TREND_STRIP_WIDTH,
 };
+use weather_core::sensors::{HUMIDITY_PLACEHOLDER, ILLUMINANCE_PLACEHOLDER, TEMP_PLACEHOLDER};
 
 use crate::blitter::UiRegion;
 
@@ -107,6 +109,7 @@ pub(crate) struct LabelSpec {
     pub(crate) anchor: Point,
     pub(crate) alignment: HorizontalAlignment,
     pub(crate) color: Rgb565,
+    pub(crate) placeholder: &'static str,
 }
 
 pub(crate) const SPEC_TIME: LabelSpec = LabelSpec {
@@ -116,6 +119,7 @@ pub(crate) const SPEC_TIME: LabelSpec = LabelSpec {
     anchor: to_point(ANCHOR_TIME),
     alignment: HorizontalAlignment::Left,
     color: COLOR_WHITE,
+    placeholder: TIME_PLACEHOLDER,
 };
 
 pub(crate) const SPEC_DATE: LabelSpec = LabelSpec {
@@ -125,6 +129,7 @@ pub(crate) const SPEC_DATE: LabelSpec = LabelSpec {
     anchor: to_point(ANCHOR_DATE),
     alignment: HorizontalAlignment::Left,
     color: COLOR_DATE,
+    placeholder: DATE_PLACEHOLDER,
 };
 
 pub(crate) const SPEC_TEMP_OUT: LabelSpec = LabelSpec {
@@ -134,6 +139,7 @@ pub(crate) const SPEC_TEMP_OUT: LabelSpec = LabelSpec {
     anchor: to_point(ANCHOR_TEMP_OUT),
     alignment: HorizontalAlignment::Right,
     color: COLOR_GOLD,
+    placeholder: TEMP_PLACEHOLDER,
 };
 
 pub(crate) const SPEC_TEMP_IN: LabelSpec = LabelSpec {
@@ -143,6 +149,7 @@ pub(crate) const SPEC_TEMP_IN: LabelSpec = LabelSpec {
     anchor: to_point(ANCHOR_TEMP_IN),
     alignment: HorizontalAlignment::Right,
     color: COLOR_ORANGE,
+    placeholder: TEMP_PLACEHOLDER,
 };
 
 pub(crate) const SPEC_HUMIDITY: LabelSpec = LabelSpec {
@@ -152,6 +159,7 @@ pub(crate) const SPEC_HUMIDITY: LabelSpec = LabelSpec {
     anchor: to_point(ANCHOR_HUMIDITY),
     alignment: HorizontalAlignment::Left,
     color: COLOR_WHITE,
+    placeholder: HUMIDITY_PLACEHOLDER,
 };
 
 pub(crate) const SPEC_ILLUMINANCE: LabelSpec = LabelSpec {
@@ -161,4 +169,5 @@ pub(crate) const SPEC_ILLUMINANCE: LabelSpec = LabelSpec {
     anchor: to_point(ANCHOR_ILLUMINANCE),
     alignment: HorizontalAlignment::Right,
     color: COLOR_WHITE,
+    placeholder: ILLUMINANCE_PLACEHOLDER,
 };

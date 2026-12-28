@@ -47,16 +47,26 @@ impl RegionRect {
         }
     }
 
-    /// Returns the exclusive right edge X coordinate (`x + width`).
+    /// Returns the exclusive right edge X coordinate (`x + width`, saturating at `i32::MAX`).
     #[must_use]
     pub const fn right(self) -> i32 {
-        self.x + self.width as i32
+        let sum = (self.x as i64) + (self.width as i64);
+        if sum > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            sum as i32
+        }
     }
 
-    /// Returns the exclusive bottom edge Y coordinate (`y + height`).
+    /// Returns the exclusive bottom edge Y coordinate (`y + height`, saturating at `i32::MAX`).
     #[must_use]
     pub const fn bottom(self) -> i32 {
-        self.y + self.height as i32
+        let sum = (self.y as i64) + (self.height as i64);
+        if sum > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            sum as i32
+        }
     }
 
     /// Returns the total pixel count (`width * height`).
@@ -69,12 +79,14 @@ impl RegionRect {
     /// [`DISPLAY_WIDTH`] × [`DISPLAY_HEIGHT`].
     #[must_use]
     pub const fn fits_in_display(self) -> bool {
+        let right = (self.x as i64) + (self.width as i64);
+        let bottom = (self.y as i64) + (self.height as i64);
         self.width > 0
             && self.height > 0
             && self.x >= 0
             && self.y >= 0
-            && self.right() <= DISPLAY_WIDTH as i32
-            && self.bottom() <= DISPLAY_HEIGHT as i32
+            && right <= DISPLAY_WIDTH as i64
+            && bottom <= DISPLAY_HEIGHT as i64
     }
 
     /// Returns `true` if `self` and `other` share at least one pixel.
@@ -82,10 +94,14 @@ impl RegionRect {
     /// Regions that only touch along an edge do not overlap.
     #[must_use]
     pub const fn overlaps(self, other: Self) -> bool {
-        self.x < other.right()
-            && other.x < self.right()
-            && self.y < other.bottom()
-            && other.y < self.bottom()
+        let self_x = self.x as i64;
+        let self_y = self.y as i64;
+        let other_x = other.x as i64;
+        let other_y = other.y as i64;
+        self_x < other_x + (other.width as i64)
+            && other_x < self_x + (self.width as i64)
+            && self_y < other_y + (other.height as i64)
+            && other_y < self_y + (self.height as i64)
     }
 }
 

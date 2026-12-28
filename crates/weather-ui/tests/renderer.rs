@@ -507,3 +507,45 @@ fn trend_empty_dashed_midline_and_populated_curve_are_seamless_across_strip_boun
         assert!(has_gold, "missing trend curve pixels at strip seam gx={gx}");
     }
 }
+
+#[test]
+fn overflowing_label_text_falls_back_to_placeholder_instead_of_clipping() {
+    fn region_pixels(
+        blitter: &MockBlitter,
+        region: weather_core::layout::RegionRect,
+    ) -> Vec<Rgb565> {
+        let mut pixels = Vec::with_capacity(region.area());
+        for y in region.y..region.bottom() {
+            for x in region.x..region.right() {
+                pixels.push(blitter.pixel(x, y));
+            }
+        }
+        pixels
+    }
+
+    let mut scratch = [COLOR_BG; SCRATCH_PIXELS];
+    let mut ui = WeatherUi::new(&mut scratch);
+    let mut blitter = MockBlitter::new();
+    let trend = TrendBuffer::new();
+
+    // Baseline framebuffer with placeholders rendered.
+    ui.render_initial(&mut blitter, &trend).unwrap();
+    let placeholder_time_pixels = region_pixels(&blitter, REGION_TIME);
+    let placeholder_temp_pixels = region_pixels(&blitter, REGION_TEMP_OUT);
+
+    // Render an intentionally oversized time string ("88888888" > 134 px) and an out-of-range
+    // DS18B20 fault temperature (-127.0°C) -> both must render their clean placeholders.
+    let overflow_clock = make_clock("88888888", DATE_PLACEHOLDER);
+    let fault_sensors = make_sensors(Some(-127.0), None, None, None);
+    let out = ui.update(&mut blitter, &overflow_clock, &fault_sensors, &trend);
+    assert_eq!(out.failed_count, 0);
+
+    assert_eq!(
+        region_pixels(&blitter, REGION_TIME),
+        placeholder_time_pixels
+    );
+    assert_eq!(
+        region_pixels(&blitter, REGION_TEMP_OUT),
+        placeholder_temp_pixels
+    );
+}

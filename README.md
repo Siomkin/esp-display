@@ -193,26 +193,21 @@ crates/weather-core/        # Pure no_std host-testable domain logic
 ├── src/
 │   ├── backlight.rs        # Level cycle, 13-bit PWM duty math, night-mode logic
 │   ├── button.rs           # Debounced short/long press duration state machine
-│   ├── clock.rs            # UTC parsing, Gregorian calendar math, counting, rollover, utc_minute
-│   ├── dashboard.rs        # Unified 1 Hz dashboard state machine (clock, night mode, trend, flash restore)
+│   ├── clock/              # types.rs (parsing/Stamped), calendar.rs (Hinnant math, utc_minute), tracker.rs (ClockTracker + midnight rollover)
+│   ├── dashboard.rs        # Unified 1 Hz dashboard state machine (clock, DisplayBootState, RestoreState, night mode, trend)
 │   ├── layout.rs           # Canonical 320×172 display bounds, 7 dirty regions, 2×150px trend strips, anchors
-│   ├── mqtt.rs             # URI/DNS parser, MAC-suffixed client ID formatter, CONNECT packet budget
-│   ├── mqtt_session.rs     # Outbound-only MQTT 5.0 keepalive & bounded ACK deadline policy
+│   ├── mqtt/               # uri.rs (URI/DNS, client ID, CONNECT budget), session.rs (MQTT 5.0 keepalive & ACK deadlines)
 │   ├── rgb.rs              # 192-step rainbow color wheel & animation cadence
-│   ├── sensors.rs          # Topic dispatch, strict float validation, staleness, formatting
+│   ├── sensors/            # types.rs (TopicMap/UpdatedFields/IngestError), state.rs (ingest & staleness), format.rs (display formatting)
 │   ├── text.rs             # Stack-allocated UTF-8 string helper
-│   ├── trend.rs            # 120-sample shift ring buffer, drift-free cadence, outage suppression, UTC gap reconcile, Y range, projection
-│   ├── trend_store.rs      # 256 KB wear-leveled CRC-32 flash ring store with safe torn-write recovery
-│   └── wifi.rs             # WiFi station reconnect backoff schedule
-└── tests/
-    ├── partition_table.rs  # Verifies partitions.csv reserves trend partition without overlap
-    ├── spec_parity.rs      # Cross-module OpenSpec parity tests
-    └── ui_layout.rs        # Production u8g2-fonts glyph-bounds & zero-clipping tests
+│   ├── trend/              # buffer.rs (120-sample ring, UTC-aligned restore, Y range), store.rs + store_tests.rs (256 KB CRC-32 flash ring)
+│   └── wifi.rs             # WiFi station reconnect backoff schedule & association/DHCP timeouts
+└── tests/                  # Dedicated host test files per domain (backlight, button, clock, dashboard, layout, mqtt, partition_table, rgb, sensors, spec_parity, text, trend, ui_layout, wifi)
 crates/weather-ui/          # Hardware-independent no_std dirty-region RGB565 renderer
-├── src/lib.rs              # RegionBlitter, WeatherUi, optical edge alignment, transactional cache
+├── src/                    # blitter.rs, style.rs, trend_chart.rs, renderer.rs (WeatherUi)
 └── tests/renderer.rs       # 320×172 framebuffer tests (flush counts, SPI retries, optical margins, trend seam)
 crates/weather-config/      # Compile-time TOML parser, validator, and Rust codegen
-├── src/lib.rs              # Reuses weather-core URI, CONNECT budget & length/range validation
+├── src/                    # error.rs, model.rs, validate.rs, codegen.rs
 └── tests/config_validation.rs
 src/                        # ESP32-C6 firmware
 ├── main.rs                 # Boot sequence & Embassy task spawning

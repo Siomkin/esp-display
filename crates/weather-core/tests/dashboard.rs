@@ -540,7 +540,9 @@ fn cold_boot_midnight_grace_expires_and_discards_if_date_never_corrects() {
     assert_eq!(t1.restore_outcome, None);
     assert_eq!(t1.save_trend, None);
 
-    // Once MIDNIGHT_RESTORE_GRACE_MS elapses without correction, cleanly discard & record live.
+    // Once MIDNIGHT_RESTORE_GRACE_MS elapses without correction, cleanly discard saved
+    // history and start live display recording, while suppressing flash writes until a
+    // trustworthy clock update resolves the suspicious pair.
     let t_expire = 1_000 + MIDNIGHT_RESTORE_GRACE_MS;
     let t2 = dash.tick(
         &make_sensors(
@@ -554,13 +556,166 @@ fn cold_boot_midnight_grace_expires_and_discards_if_date_never_corrects() {
     assert_eq!(
         t2.restore_outcome,
         Some(RestoreOutcome::Discarded {
-            gap_minutes: -1439,
+            gap_minutes: -1438,
             saved_utc_minute: 1439,
-            now_utc_minute: 0,
+            now_utc_minute: 1,
         })
     );
     assert_eq!(dash.trend().sample_count(), 1);
-    assert_eq!(t2.save_trend.as_ref().map(|s| s.utc_minute), Some(0));
+    assert_eq!(t2.save_trend, None);
+
+    // When corrected date 2000-01-02 arrives later, trust is restored and next minute persists.
+    let t3 = dash.tick(
+        &make_sensors(
+            Some(20.6),
+            Some(("2000-01-02", t_expire + 1_000)),
+            Some(("00:00", 1_000)),
+        ),
+        t_expire + 1_000,
+    );
+    assert_eq!(t3.clock.utc_minute, Some(1441));
+    assert_eq!(t3.clock.date_text, "SUN, 02 JAN");
+
+    let t4 = dash.tick(
+        &make_sensors(
+            Some(20.7),
+            Some(("2000-01-02", t_expire + 1_000)),
+            Some(("00:00", 1_000)),
+        ),
+        t_expire + TREND_PERIOD_MS,
+    );
+    assert_eq!(t4.save_trend.as_ref().map(|s| s.utc_minute), Some(1442));
+}
+
+#[test]
+fn cold_boot_date_first_hhmm_broker_restores_when_midnight_arrives_45s_later() {
+    let night = NightWindow::try_new(22, 8).unwrap();
+    // Last saved snapshot: 2000-01-01 23:59 UTC (minute 1439).
+    let saved = make_saved(1439);
+    let mut dash = Dashboard::new(night, 0, Some(saved));
+    let _ = dash.enable_boot_backlight();
+
+    // 1 s: cold boot 45 s before midnight on an HH:MM broker where D+1 arrived before "00:00".
+    let t1 = dash.tick(
+        &make_sensors(
+            Some(20.5),
+            Some(("2000-01-02", 1_000)),
+            Some(("23:59", 1_000)),
+        ),
+        1_000,
+    );
+    assert_eq!(t1.restore_outcome, None);
+    assert_eq!(t1.save_trend, None);
+    assert!(dash.has_pending_restore());
+
+    // 30 s: past the old 15 s window, still holding provisionally without poisoning the anchor.
+    let t30 = dash.tick(
+        &make_sensors(
+            Some(20.5),
+            Some(("2000-01-02", 1_000)),
+            Some(("23:59", 1_000)),
+        ),
+        30_000,
+    );
+    assert_eq!(t30.restore_outcome, None);
+    assert_eq!(t30.save_trend, None);
+    assert!(dash.has_pending_restore());
+
+    // 46 s: "00:00" arrives 45 s after boot -> restores saved history at SUN, 02 JAN (minute 1440),
+    // never advancing to MON, 03 JAN (minute 2880).
+    let t46 = dash.tick(
+        &make_sensors(
+            Some(20.5),
+            Some(("2000-01-02", 1_000)),
+            Some(("00:00", 46_000)),
+        ),
+        46_000,
+    );
+    assert!(!dash.has_pending_restore());
+    assert_eq!(t46.clock.utc_minute, Some(1440));
+    assert_eq!(t46.clock.date_text, "SUN, 02 JAN");
+    assert_eq!(
+        t46.restore_outcome,
+        Some(RestoreOutcome::Restored {
+            gap_minutes: 1,
+            sample_count: 4,
+        })
+    );
+    assert_eq!(dash.trend().get(118), Some(Some(200)));
+    assert_eq!(dash.trend().get(119), Some(Some(205)));
+}
+
+#[test]
+fn late_time_correction_after_date_first_grace_expiry_repairs_clock_and_persists_correct_minute() {
+    let night = NightWindow::try_new(22, 8).unwrap();
+    let saved = make_saved(1439);
+    let mut dash = Dashboard::new(night, 0, Some(saved));
+    let _ = dash.enable_boot_backlight();
+
+    // 1 s: cold boot receives January 2 with 23:59:58 (provisional).
+    let t1 = dash.tick(
+        &make_sensors(
+            Some(20.0),
+            Some(("2000-01-02", 1_000)),
+            Some(("23:59:58", 1_000)),
+        ),
+        1_000,
+    );
+    assert_eq!(t1.restore_outcome, None);
+    assert_eq!(t1.save_trend, None);
+
+    // Grace expires at 1s + MIDNIGHT_RESTORE_GRACE_MS (76 s) with unresolved skew -> discards
+    // saved history, does NOT persist 2881, and keeps the UTC rollover anchor provisional.
+    let t_expire = 1_000 + MIDNIGHT_RESTORE_GRACE_MS;
+    let t_exp = dash.tick(
+        &make_sensors(
+            Some(20.0),
+            Some(("2000-01-02", 1_000)),
+            Some(("23:59:58", 1_000)),
+        ),
+        t_expire,
+    );
+    assert!(!dash.has_pending_restore());
+    assert_eq!(
+        t_exp.restore_outcome,
+        Some(RestoreOutcome::Discarded {
+            gap_minutes: 1442,
+            saved_utc_minute: 1439,
+            now_utc_minute: 2881,
+        })
+    );
+    assert_eq!(t_exp.save_trend, None);
+
+    // 1 s after grace expiry: late correct time 00:01:14 arrives -> clock repairs to
+    // SUN, 02 JAN (minute 1441), NOT MON, 03 JAN (minute 2881).
+    let t_late = t_expire + 1_000;
+    let t_repaired = dash.tick(
+        &make_sensors(
+            Some(20.1),
+            Some(("2000-01-02", 1_000)),
+            Some(("00:01:14", t_late)),
+        ),
+        t_late,
+    );
+    assert_eq!(t_repaired.clock.utc_minute, Some(1441));
+    assert_eq!(t_repaired.clock.date_text, "SUN, 02 JAN");
+
+    // 60 s after expiry: next flash save persists minute 1442 (not 2882).
+    let t_next = t_expire + TREND_PERIOD_MS;
+    let t_saved = dash.tick(
+        &make_sensors(
+            Some(20.2),
+            Some(("2000-01-02", 1_000)),
+            Some(("00:01:14", t_late)),
+        ),
+        t_next,
+    );
+    assert_eq!(t_saved.clock.utc_minute, Some(1442));
+    assert_eq!(t_saved.clock.date_text, "SUN, 02 JAN");
+    assert_eq!(
+        t_saved.save_trend.as_ref().map(|s| s.utc_minute),
+        Some(1442)
+    );
 }
 
 #[test]
@@ -717,4 +872,67 @@ fn utc_first_restore_retains_alignment_when_temp_arrives_tick_after_empty_interv
     assert_eq!(persisted.samples[111], Some(200));
     assert_eq!(persisted.samples[118], Some(210));
     assert_eq!(persisted.samples[119], Some(212));
+}
+
+#[test]
+fn utc_first_restore_with_backward_clock_correction_does_not_advance_history_twice() {
+    let night = NightWindow::try_new(22, 8).unwrap();
+    let saved = make_saved(0);
+    let mut dash = Dashboard::new(night, 0, Some(saved));
+    let _ = dash.enable_boot_backlight();
+
+    // 1 s: 00:05:00 (minute 5) -> restore history without temperature.
+    let _ = dash.tick(
+        &make_sensors(None, Some(("2000-01-01", 1_000)), Some(("00:05:00", 1_000))),
+        1_000,
+    );
+    assert_eq!(dash.trend().get(114), Some(Some(200)));
+
+    // 61 s: 1-second backward clock correction reports 00:05:59 (still minute 5) with no temp.
+    // Must NOT advance history or persist a duplicate minute-5 gap.
+    let t61 = dash.tick(
+        &make_sensors(
+            None,
+            Some(("2000-01-01", 1_000)),
+            Some(("00:05:59", 61_000)),
+        ),
+        61_000,
+    );
+    assert_eq!(t61.clock.utc_minute, Some(5));
+    assert_eq!(t61.save_trend, None);
+    assert_eq!(dash.trend().get(114), Some(Some(200)));
+
+    // 62 s: 00:06:00 (minute 6) -> first live temperature 21.0°C arrives and advances by 1 slot.
+    let t62 = dash.tick(
+        &make_sensors(
+            Some(21.0),
+            Some(("2000-01-01", 1_000)),
+            Some(("00:05:59", 61_000)),
+        ),
+        62_000,
+    );
+    assert_eq!(t62.clock.utc_minute, Some(6));
+    assert_eq!(dash.trend().get(113), Some(Some(200)));
+    assert_eq!(dash.trend().get(119), Some(Some(210)));
+    let p6 = t62.save_trend.expect("must persist aligned minute-6 trend");
+    assert_eq!(p6.utc_minute, 6);
+    assert_eq!(p6.samples[113], Some(200));
+    assert_eq!(p6.samples[119], Some(210));
+
+    // 122 s: 00:07:00 (minute 7) -> 20.0°C sits at index 112 (7 minutes old).
+    let t122 = dash.tick(
+        &make_sensors(
+            Some(21.2),
+            Some(("2000-01-01", 1_000)),
+            Some(("00:05:59", 61_000)),
+        ),
+        122_000,
+    );
+    let p7 = t122
+        .save_trend
+        .expect("must persist aligned minute-7 trend");
+    assert_eq!(p7.utc_minute, 7);
+    assert_eq!(p7.samples[112], Some(200));
+    assert_eq!(p7.samples[118], Some(210));
+    assert_eq!(p7.samples[119], Some(212));
 }

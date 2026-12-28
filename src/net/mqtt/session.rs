@@ -18,7 +18,9 @@ use weather_core::mqtt::{DEFAULT_MQTT_KEEPALIVE_SECS, MQTT_PACKET_BUF_SIZE};
 use weather_core::mqtt_session::{Deadline, KeepAlive, SessionAction};
 use weather_core::sensors::{IngestOutcome, IngestedValue, SensorField};
 
-use super::transport::{SessionError, remaining_duration, send_packet, wait_read_ready_until};
+use super::transport::{
+    SessionError, remaining_duration, send_packet, wait_read_or_eof, wait_read_ready_until,
+};
 use super::{ALL_SUBSCRIPTION_TOPICS, MQTT_IO_TIMEOUT_MS, TOPICS};
 use crate::config;
 use crate::state::SharedSensors;
@@ -197,12 +199,10 @@ pub(super) async fn run_session(
             }
         };
 
-        // `wait_read_ready` consumes zero bytes and is cancel-safe across timer wakeups.
-        match select(socket.wait_read_ready(), next_timer).await {
-            Either::First(()) => {
-                if !socket.can_recv() && !socket.may_recv() {
-                    return SessionError::PeerClosed;
-                }
+        // `wait_read_or_eof` consumes zero bytes, is cancel-safe across timer wakeups,
+        // and wakes immediately on peer `FIN`/`RST` even when `ServerKeepAlive(0)` is active.
+        match select(wait_read_or_eof(socket), next_timer).await {
+            Either::First(Ok(())) => {
                 let io_deadline = Deadline::after(Instant::now().as_millis(), MQTT_IO_TIMEOUT_MS);
                 match receive_and_dispatch(socket, pkt_buf, &mut state, sensors, io_deadline).await
                 {
@@ -223,6 +223,7 @@ pub(super) async fn run_session(
                     Err(err) => return err,
                 }
             }
+            Either::First(Err(err)) => return err,
             Either::Second(()) => {
                 // Re-evaluate `keepalive.poll` at top of loop to send PINGREQ or reconnect.
             }

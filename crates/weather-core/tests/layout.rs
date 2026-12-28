@@ -91,4 +91,10 @@ fn overlap_predicate_handles_touching_and_intersecting_rects() {
     assert!(!a.overlaps(touching_bottom));
     assert!(a.overlaps(intersecting));
     assert!(intersecting.overlaps(a));
+
+    // Extreme u32 dimensions must not wrap via `as i32` into false positives.
+    let huge = RegionRect::new(0, 0, u32::MAX, 15);
+    assert!(!huge.fits_in_display());
+    assert_eq!(huge.right(), i32::MAX);
+    assert!(huge.overlaps(a));
 }

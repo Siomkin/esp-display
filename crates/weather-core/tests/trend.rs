@@ -7,6 +7,9 @@ fn rounding_to_tenths_matches_lroundf() {
     assert_eq!(temp_to_tenths(23.55), Some(236));
     assert_eq!(temp_to_tenths(-1.25), Some(-13));
     assert_eq!(temp_to_tenths(-0.04), Some(0));
+    assert_eq!(temp_to_tenths(-3276.7), Some(-32767));
+    // i16::MIN (-32768) is reserved as the flash None sentinel and must never be returned.
+    assert_eq!(temp_to_tenths(-3276.75), None);
     assert_eq!(temp_to_tenths(f32::NAN), None);
     assert_eq!(temp_to_tenths(f32::INFINITY), None);
     assert_eq!(temp_to_tenths(5000.0), None);
@@ -406,6 +409,41 @@ fn utc_first_reconcile_retains_pending_utc_across_empty_interval_until_first_liv
     assert!(trend.poll_with_utc(Some(21.5), 122_000, Some(8)));
     assert_eq!(trend.get(111), Some(Some(200)));
     assert_eq!(trend.get(118), Some(Some(210)));
+    assert_eq!(trend.get(119), Some(Some(215)));
+}
+
+#[test]
+fn utc_first_reconcile_holds_pending_slot_on_same_minute_backward_clock_correction() {
+    let mut saved = [None; TREND_CAPACITY];
+    saved[118] = Some(195);
+    saved[119] = Some(200);
+
+    let mut trend = TrendBuffer::new();
+    // 1s: restore at 00:05:00 (utc=5) without temperature.
+    assert!(trend.reconcile_saved(&saved, 5, None, 1_000, 5));
+    let rev_after_restore = trend.revision();
+    assert_eq!(trend.get(114), Some(Some(200)));
+
+    // 61s: 60 monotonic seconds elapsed, but backward clock correction keeps UTC at minute 5.
+    assert!(!trend.poll_with_utc(None, 61_000, Some(5)));
+    assert_eq!(trend.revision(), rev_after_restore);
+    assert_eq!(trend.get(114), Some(Some(200)));
+
+    // 62s: UTC advances to minute 6 with first live temp -> advances by 1 slot cleanly.
+    assert!(trend.poll_with_utc(Some(21.0), 62_000, Some(6)));
+    assert_eq!(trend.get(113), Some(Some(200)));
+    assert_eq!(trend.get(119), Some(Some(210)));
+}
+
+#[test]
+fn extreme_i32_utc_delta_in_pending_restore_does_not_overflow() {
+    let mut saved = [None; TREND_CAPACITY];
+    saved[119] = Some(200);
+
+    let mut trend = TrendBuffer::new();
+    assert!(trend.reconcile_saved(&saved, 1, None, 1_000, i32::MIN));
+    assert!(trend.poll_with_utc(Some(21.5), 2_000, Some(i32::MAX)));
+    assert_eq!(trend.sample_count(), 1);
     assert_eq!(trend.get(119), Some(Some(215)));
 }
 

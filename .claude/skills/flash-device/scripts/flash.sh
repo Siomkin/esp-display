@@ -6,7 +6,8 @@ CHIP="esp32c6"
 BAUD=460800
 FLASH_SIZE="8mb"
 PARTITION_TABLE="partitions.csv"
-ELF_REL="target/riscv32imac-unknown-none-elf/release/esp-weather-display"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+ELF_PATH="${TARGET_DIR}/riscv32imac-unknown-none-elf/release/esp-weather-display"
 
 PORT=""
 MONITOR_SECS=0
@@ -92,8 +93,8 @@ echo "Build:   cargo build --release (riscv32imac-unknown-none-elf)"
 
 cargo build --release
 
-if [[ ! -f "$ELF_REL" ]]; then
-  echo "Built ELF not found at $ELF_REL" >&2
+if [[ ! -f "$ELF_PATH" ]]; then
+  echo "Built ELF not found at $ELF_PATH" >&2
   exit 1
 fi
 
@@ -110,7 +111,7 @@ espflash flash \
   --partition-table "$PARTITION_TABLE" \
   --non-interactive \
   --skip-update-check \
-  "$ELF_REL"
+  "$ELF_PATH"
 
 echo "Flashed: $PORT"
 
@@ -129,16 +130,21 @@ if [[ "$MONITOR_SECS" -gt 0 ]]; then
   "${PY_CMD[@]}" - "$PORT" "$MONITOR_SECS" <<'PY'
 import serial, sys, time
 port, secs = sys.argv[1], float(sys.argv[2])
-s = serial.Serial(port, 115200, timeout=0.2)
-s.dtr = False; s.rts = True; time.sleep(0.1); s.rts = False
-s.close()
 end = time.time() + secs
+reset_done = False
 while time.time() < end:
     try:
         s = serial.Serial(port, 115200, timeout=0.2)
+        if not reset_done:
+            s.dtr = False; s.rts = True; time.sleep(0.1); s.rts = False
+            s.close()
+            reset_done = True
+            time.sleep(0.2)
+            continue
         while time.time() < end:
             sys.stdout.write(s.read(4096).decode("utf-8", "replace"))
             sys.stdout.flush()
+        s.close()
     except (serial.SerialException, OSError):
         time.sleep(0.2)
 PY

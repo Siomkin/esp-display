@@ -201,13 +201,52 @@ fn enforces_exact_wifi_ssid_and_password_byte_bounds_without_leaking_password() 
         })
     ));
 
-    // Password: empty allowed (open network), 64B accepted, 65B rejected without leaking secret
+    // Password: empty allowed (open network), 1..=7B rejected, 8..=63B accepted,
+    // 64B hex accepted, 64B non-hex rejected, 65B rejected — all without leaking secrets.
     let open_cfg = parse_and_validate(&base_toml().replacen("TestPassword123", "", 1))
         .expect("empty WiFi password must be allowed");
     assert_eq!(open_cfg.wifi().password(), "");
 
-    let pass_64 = "p".repeat(MAX_WIFI_PASSWORD_LEN);
-    assert!(parse_and_validate(&base_toml().replacen("TestPassword123", &pass_64, 1)).is_ok());
+    for short_pass in ["Q", "Xz9q", "K7mP2vR"] {
+        let err = parse_and_validate(&base_toml().replacen("TestPassword123", short_pass, 1))
+            .expect_err("1..=7-byte WPA2 password must fail");
+        assert!(matches!(
+            err,
+            ConfigError::InvalidField {
+                field: "wifi.password",
+                ..
+            }
+        ));
+        assert!(!err.to_string().contains(short_pass));
+        assert!(!format!("{err:?}").contains(short_pass));
+    }
+
+    assert!(parse_and_validate(&base_toml().replacen("TestPassword123", "12345678", 1)).is_ok());
+    let pass_63 = "p".repeat(MAX_WIFI_PASSWORD_LEN - 1);
+    assert!(parse_and_validate(&base_toml().replacen("TestPassword123", &pass_63, 1)).is_ok());
+
+    let pass_64_hex = "aB09".repeat(16);
+    assert_eq!(pass_64_hex.len(), MAX_WIFI_PASSWORD_LEN);
+    assert!(parse_and_validate(&base_toml().replacen("TestPassword123", &pass_64_hex, 1)).is_ok());
+
+    let non_hex_secret = "SecretNonHexPass64";
+    let pass_64_non_hex = format!(
+        "{non_hex_secret}{}",
+        "z".repeat(MAX_WIFI_PASSWORD_LEN - non_hex_secret.len())
+    );
+    assert_eq!(pass_64_non_hex.len(), MAX_WIFI_PASSWORD_LEN);
+    let non_hex_err =
+        parse_and_validate(&base_toml().replacen("TestPassword123", &pass_64_non_hex, 1))
+            .expect_err("64-byte non-hex WPA2 password must fail");
+    assert!(matches!(
+        non_hex_err,
+        ConfigError::InvalidField {
+            field: "wifi.password",
+            ..
+        }
+    ));
+    assert!(!non_hex_err.to_string().contains(non_hex_secret));
+    assert!(!format!("{non_hex_err:?}").contains(non_hex_secret));
 
     let secret_marker = "TopSecretWiFiPass987";
     let pass_65 = format!(
@@ -477,7 +516,7 @@ fn normalizes_optional_mqtt_credentials() {
     let omitted = r#"
 [wifi]
 ssid = "TestWiFi"
-password = "pass"
+password = "TestPass8"
 
 [mqtt]
 broker_uri = "mqtt://192.168.1.100"
@@ -673,4 +712,79 @@ fn enforces_mqtt_connect_packet_budget_without_leaking_credentials() {
         !debug_msg.contains(secret_marker),
         "MQTT password leaked in Debug: {debug_msg}"
     );
+}
+
+#[test]
+fn rejects_mqtt_topic_wildcards_and_nul_bytes_without_leaking_secrets() {
+    for bad_topic in [
+        "/devices/+/controls/temperature",
+        "/devices/#",
+        "/devices/temp\\u0000x",
+    ] {
+        let toml =
+            base_toml().replacen("/devices/outside-sensor/controls/temperature", bad_topic, 1);
+        assert!(
+            matches!(
+                parse_and_validate(&toml),
+                Err(ConfigError::InvalidField {
+                    field: "topics.temp_outside",
+                    ..
+                })
+            ),
+            "expected InvalidField for topic {bad_topic:?}"
+        );
+    }
+
+    // NUL bytes in SSID, WiFi password, MQTT client_id, username, and password are all rejected.
+    let nul_ssid = base_toml().replacen("TestWiFi", "Test\\u0000WiFi", 1);
+    assert!(matches!(
+        parse_and_validate(&nul_ssid),
+        Err(ConfigError::InvalidField {
+            field: "wifi.ssid",
+            ..
+        })
+    ));
+
+    let nul_wifi_pw = base_toml().replacen("TestPassword123", "SecretPass\\u000099", 1);
+    let err = parse_and_validate(&nul_wifi_pw).expect_err("NUL in wifi.password must fail");
+    assert!(matches!(
+        err,
+        ConfigError::InvalidField {
+            field: "wifi.password",
+            ..
+        }
+    ));
+    assert!(!err.to_string().contains("SecretPass"));
+    assert!(!format!("{err:?}").contains("SecretPass"));
+
+    let nul_client_id = base_toml().replacen("wirenboard", "wb\\u00001", 1);
+    assert!(matches!(
+        parse_and_validate(&nul_client_id),
+        Err(ConfigError::InvalidField {
+            field: "mqtt.client_id",
+            ..
+        })
+    ));
+
+    let nul_user = base_toml().replacen("username = \"\"", "username = \"usr\\u00001\"", 1);
+    assert!(matches!(
+        parse_and_validate(&nul_user),
+        Err(ConfigError::InvalidField {
+            field: "mqtt.username",
+            ..
+        })
+    ));
+
+    let nul_mqtt_pw =
+        base_toml().replacen("password = \"\"", "password = \"MqttSecret\\u0000pw\"", 1);
+    let mqtt_err = parse_and_validate(&nul_mqtt_pw).expect_err("NUL in mqtt.password must fail");
+    assert!(matches!(
+        mqtt_err,
+        ConfigError::InvalidField {
+            field: "mqtt.password",
+            ..
+        }
+    ));
+    assert!(!mqtt_err.to_string().contains("MqttSecret"));
+    assert!(!format!("{mqtt_err:?}").contains("MqttSecret"));
 }

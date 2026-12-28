@@ -2,7 +2,10 @@
 
 use core::error::Error;
 use core::fmt;
+use core::future::{Future as _, poll_fn};
 use core::net::Ipv4Addr;
+use core::pin::pin;
+use core::task::Poll;
 
 use embassy_net::dns::{self, DnsQueryType, DnsSocket};
 use embassy_net::tcp::{ConnectError, TcpSocket};
@@ -143,19 +146,44 @@ pub(super) fn remaining_duration(deadline: Deadline) -> Result<Duration, Session
     Ok(Duration::from_millis(rem_ms))
 }
 
+/// Waits until `socket` has unread inbound bytes (`Ok(())`), or returns
+/// [`SessionError::PeerClosed`] immediately once the peer closes or resets the connection.
+///
+/// Cancel-safe (consumes zero bytes). Unlike raw `TcpSocket::wait_read_ready()`, this also
+/// resolves on peer `FIN`/`RST` when the receive buffer is empty (`!can_recv() && !may_recv()`).
+pub(super) async fn wait_read_or_eof(socket: &TcpSocket<'_>) -> Result<(), SessionError> {
+    poll_fn(|cx| {
+        if socket.can_recv() {
+            return Poll::Ready(Ok(()));
+        }
+        if !socket.may_recv() {
+            return Poll::Ready(Err(SessionError::PeerClosed));
+        }
+        let mut fut = pin!(socket.wait_read_ready());
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                if socket.can_recv() {
+                    Poll::Ready(Ok(()))
+                } else if !socket.may_recv() {
+                    Poll::Ready(Err(SessionError::PeerClosed))
+                } else {
+                    Poll::Pending
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
 /// Waits until `socket` has inbound bytes (or EOF) before `deadline` expires.
 pub(super) async fn wait_read_ready_until(
-    socket: &mut TcpSocket<'_>,
+    socket: &TcpSocket<'_>,
     deadline: Deadline,
 ) -> Result<(), SessionError> {
     let timeout = remaining_duration(deadline)?;
-    match with_timeout(timeout, socket.wait_read_ready()).await {
-        Ok(()) => {
-            if !socket.can_recv() && !socket.may_recv() {
-                return Err(SessionError::PeerClosed);
-            }
-            Ok(())
-        }
+    match with_timeout(timeout, wait_read_or_eof(socket)).await {
+        Ok(result) => result,
         Err(_) => Err(SessionError::Timeout),
     }
 }

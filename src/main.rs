@@ -47,7 +47,9 @@ async fn main(spawner: Spawner) {
     // 1. Initialize WS2812 RGB LED (GPIO 8) and clear pixel to off.
     let rgb_led = led::rgb::RgbLed::init(peripherals.RMT, peripherals.GPIO8).await;
 
-    // 2. Initialize ST7789 display (SPI2 DMA, SD_CS held high) and LEDC backlight at duty 0 (off).
+    // 2. Drive LEDC backlight to duty 0 (off) BEFORE ST7789 `DISPON` so uninitialized GRAM
+    //    cannot illuminate during the ~300 ms display init sequence.
+    let backlight = BacklightPwm::new(peripherals.LEDC, peripherals.GPIO22);
     let display = St7789Display::new(DisplayPins {
         spi: peripherals.SPI2,
         dma: peripherals.DMA_CH0,
@@ -59,7 +61,6 @@ async fn main(spawner: Spawner) {
         lcd_dc: peripherals.GPIO15,
         lcd_rst: peripherals.GPIO21,
     });
-    let backlight = BacklightPwm::new(peripherals.LEDC, peripherals.GPIO22);
 
     // 3. Probe wear-leveled 256 KB flash trend partition and flush the initial placeholder frame
     //    completely before enabling boot 5% backlight.

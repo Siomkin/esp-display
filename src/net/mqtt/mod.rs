@@ -91,8 +91,11 @@ pub async fn mqtt_task(
             }
         };
 
+        // Do not set a `smoltcp` socket timeout: in `smoltcp` 0.12 it aborts an idle
+        // `ESTABLISHED` socket after N seconds of broker silence even when the TX buffer
+        // is empty. Every connect, read, write, and `PINGRESP` exchange is bounded
+        // explicitly by `embassy_time::with_timeout` and `Deadline`.
         let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        socket.set_timeout(Some(MQTT_IO_TIMEOUT));
 
         log::info!("MQTT: connecting TCP to {}:{}...", broker_ip, broker.port);
         if let Err(err) = transport::connect_tcp(&mut socket, broker_ip, broker.port).await {

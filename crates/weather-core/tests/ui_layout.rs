@@ -18,7 +18,7 @@ use weather_core::layout::{
 };
 use weather_core::sensors::{HUMIDITY_PLACEHOLDER, ILLUMINANCE_PLACEHOLDER, TEMP_PLACEHOLDER};
 
-// Keep these 2-tier font bindings in lockstep with `crates/weather-ui/src/lib.rs`
+// Keep these 2-tier font bindings in lockstep with `crates/weather-ui/src/style.rs`
 // (`FONT_LARGE` = `u8g2_font_logisoso38_tf`, `FONT_SECONDARY` = `u8g2_font_logisoso24_tf`).
 // `weather-core` intentionally has zero runtime font dependencies, so this host test
 // mirrors the exact production typefaces to verify zero glyph clipping on the host.

@@ -167,14 +167,15 @@ impl ClockTracker {
         // Preserve any established rollover offset bound to this exact stamped date reading.
         // A positive offset (delayed date after midnight) persists until a newer date arrives
         // or expires; a negative offset (early date before midnight) applies only while the
-        // time payload is still pre-midnight.
+        // time payload is still pre-midnight AND within one skew window of receiving that date
+        // so it cannot resurrect 23 hours later after a time outage.
         let mut day_offset = match self.date_correction {
             Some(corr) if corr.source_date == d_stamped => {
-                if corr.day_offset < 0 && time_s < SECONDS_PER_DAY - MIDNIGHT_SKEW_WINDOW_SECS {
-                    0
-                } else {
-                    corr.day_offset
-                }
+                let neg_expired = corr.day_offset < 0
+                    && (time_s < SECONDS_PER_DAY - MIDNIGHT_SKEW_WINDOW_SECS
+                        || now_ms.saturating_sub(corr.source_date.updated_at_ms)
+                            >= (MIDNIGHT_SKEW_WINDOW_SECS as u64) * 1_000);
+                if neg_expired { 0 } else { corr.day_offset }
             }
             _ => 0,
         };

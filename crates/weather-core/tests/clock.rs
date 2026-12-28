@@ -575,3 +575,39 @@ fn established_rollover_survives_time_outage_while_date_stays_fresh() {
     assert_eq!(s_resume.utc_minute, Some(1501));
     assert_eq!(s_resume.date_text, "SUN, 02 JAN");
 }
+
+#[test]
+fn negative_pre_midnight_date_correction_does_not_resurrect_after_23h_time_outage() {
+    let mut tracker = ClockTracker::new();
+    let d1: CivilDate = "2000-01-01".parse().unwrap();
+    let d2: CivilDate = "2000-01-02".parse().unwrap();
+
+    // Establish clock at 2000-01-01 23:59:50, then receive early D+1 (2000-01-02) 5s later.
+    let _ = tracker.update(
+        Some(Stamped::new("23:59:50".parse().unwrap(), 1_000)),
+        Some(Stamped::new(d1, 1_000)),
+        1_000,
+        0,
+    );
+    let early = tracker.update(
+        Some(Stamped::new("23:59:50".parse().unwrap(), 1_000)),
+        Some(Stamped::new(d2, 6_000)),
+        6_000,
+        0,
+    );
+    assert_eq!(early.utc_minute, Some(1439));
+    assert_eq!(early.date_text, "SAT, 01 JAN");
+
+    // Time drops out until 23:30 the next evening (23h 30m later; d2 is still within 25h).
+    // The stale negative -1 day offset must have expired so date stays SUN, 02 JAN (2850),
+    // never shifting back 24h to SAT, 01 JAN (1410).
+    let t_next_evening = 6_000 + (23 * 60 + 30) * 60_000;
+    let resumed = tracker.update(
+        Some(Stamped::new("23:30:00".parse().unwrap(), t_next_evening)),
+        Some(Stamped::new(d2, 6_000)),
+        t_next_evening,
+        0,
+    );
+    assert_eq!(resumed.utc_minute, Some(1440 + 23 * 60 + 30));
+    assert_eq!(resumed.date_text, "SUN, 02 JAN");
+}

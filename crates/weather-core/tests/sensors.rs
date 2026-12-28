@@ -236,12 +236,22 @@ fn formats_negative_zero_and_extreme_values_safely() {
     assert_eq!(format_temperature(Some(-0.05)), "-0.1°C");
     assert_eq!(format_temperature(Some(-40.0)), "-40.0°C");
     assert_eq!(format_temperature(Some(-25.5)), "-25.5°C");
+    assert_eq!(format_temperature(Some(-99.9)), "-99.9°C");
+    assert_eq!(format_temperature(Some(100.0)), "100.0°C");
+    // Out-of-range hardware fault sentinels (DS18B20 -127°C, Modbus -2500°C) fall back to placeholder.
+    assert_eq!(format_temperature(Some(-127.0)), "--°C");
+    assert_eq!(format_temperature(Some(-2500.0)), "--°C");
+    assert_eq!(format_temperature(Some(150.0)), "--°C");
     assert_eq!(format_humidity(Some(-0.0)), "Hum: 0%");
     assert_eq!(format_humidity(Some(-0.4)), "Hum: 0%");
     assert_eq!(format_humidity(Some(-5.0)), "Hum: -5%");
+    assert_eq!(format_humidity(Some(-1000.0)), "Hum: --%");
+    assert_eq!(format_humidity(Some(1000.0)), "Hum: --%");
     assert_eq!(format_illuminance(Some(-0.0)), "0 lx");
     assert_eq!(format_illuminance(Some(-0.4)), "0 lx");
     assert_eq!(format_illuminance(Some(-12.0)), "-12 lx");
+    assert_eq!(format_illuminance(Some(-10_000.0)), "-- lx");
+    assert_eq!(format_illuminance(Some(1_000_000.0)), "-- lx");
     assert_eq!(format_illuminance(Some(f32::MAX)), "-- lx");
 }
 

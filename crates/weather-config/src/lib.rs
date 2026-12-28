@@ -14,7 +14,9 @@ use std::path::Path;
 
 pub use error::ConfigError;
 pub use model::{AppConfig, DisplayConfig, MqttConfig, TopicsConfig, WifiConfig};
-pub use validate::{MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, parse_and_validate};
+pub use validate::{
+    MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, MIN_WIFI_PASSWORD_LEN, parse_and_validate,
+};
 
 /// Default per-device TOML configuration file path (gitignored).
 pub const DEFAULT_CONFIG_PATH: &str = "config/app_config.toml";

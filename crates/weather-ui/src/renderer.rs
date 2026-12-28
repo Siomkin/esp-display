@@ -6,8 +6,7 @@ use weather_core::FixedStr;
 use weather_core::clock::{ClockSnapshot, DATE_PLACEHOLDER, TIME_PLACEHOLDER};
 use weather_core::layout::SCRATCH_PIXELS;
 use weather_core::sensors::{
-    HUMIDITY_PLACEHOLDER, ILLUMINANCE_PLACEHOLDER, SensorSnapshot, TEMP_PLACEHOLDER,
-    format_humidity, format_illuminance, format_temperature,
+    SensorSnapshot, format_humidity, format_illuminance, format_temperature,
 };
 use weather_core::trend::TrendBuffer;
 
@@ -230,16 +229,28 @@ fn update_label<B: RegionBlitter, const N: usize>(
     if cached == next {
         return;
     }
+    // Guard against silently clipping leading minus signs or digits if an unexpected string
+    // exceeds the label box width: render the region's clean placeholder instead.
+    let render_text = match spec.font.get_rendered_dimensions_aligned(
+        next.as_str(),
+        spec.anchor,
+        VerticalPosition::Baseline,
+        spec.alignment,
+    ) {
+        Ok(Some(bbox)) if bbox.size.width > spec.region.size.width => spec.placeholder,
+        _ => next.as_str(),
+    };
+
     let mut surface = RegionSurface::new(spec.region.size, scratch);
     let anchor = optical_anchor(
         spec.font,
-        next.as_str(),
+        render_text,
         spec.anchor,
         spec.alignment,
         spec.region.size.width,
     );
     let _ = spec.font.render_aligned(
-        next.as_str(),
+        render_text,
         anchor,
         VerticalPosition::Baseline,
         spec.alignment,
@@ -262,10 +273,3 @@ fn update_label<B: RegionBlitter, const N: usize>(
         }
     }
 }
-
-// Keep placeholder constants referenced cleanly for documentation parity.
-const _: [&str; 3] = [
-    TEMP_PLACEHOLDER,
-    HUMIDITY_PLACEHOLDER,
-    ILLUMINANCE_PLACEHOLDER,
-];

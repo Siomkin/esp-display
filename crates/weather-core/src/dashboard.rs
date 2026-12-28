@@ -5,7 +5,7 @@
 //! can be tested deterministically on the host.
 
 use crate::backlight::{BacklightController, NightWindow};
-use crate::clock::{ClockSnapshot, ClockTracker};
+use crate::clock::{CivilDate, ClockSnapshot, ClockTracker, Stamped, TimeOfDay};
 use crate::sensors::SensorSnapshot;
 use crate::trend::{TREND_CAPACITY, TrendBuffer};
 use crate::trend_store::SavedTrend;
@@ -17,7 +17,9 @@ pub const RESTORE_DEFER_MS: u64 = 15_000;
 /// Bounded reconciliation window during which a cold-boot `pending_restore` is held
 /// (and conflicting persistence writes are suppressed) when the initial UTC timestamp
 /// indicates a plausible ±1 day skew around UTC midnight.
-pub const MIDNIGHT_RESTORE_GRACE_MS: u64 = 15_000;
+///
+/// Sized to `75 s` to span a full `60 s` `"HH:MM"` MQTT publish cadence plus jitter.
+pub const MIDNIGHT_RESTORE_GRACE_MS: u64 = 75_000;
 
 const MINUTES_PER_DAY: i32 = 24 * 60;
 const MIDNIGHT_SKEW_WINDOW_MINUTES: i32 = 60;
@@ -91,7 +93,15 @@ enum RestoreState {
     /// Holding the saved snapshot through a bounded grace window because the initial
     /// cold-boot UTC pair indicates a plausible ±1 day midnight skew.
     Reconciling { saved: SavedTrend, started_ms: u64 },
-    /// Flash restore has finished (restored, discarded, dropped, or absent at boot).
+    /// Grace window expired while the cold-boot `(date, time)` pair was still skewed;
+    /// keep `ClockTracker`'s rollover anchor clear and suppress flash persistence until
+    /// a trustworthy clock observation resolves the skew.
+    AwaitingTrustedClock {
+        saved_utc_minute: i32,
+        untrusted_date: Option<Stamped<CivilDate>>,
+        untrusted_time: Option<Stamped<TimeOfDay>>,
+    },
+    /// Flash restore and cold-boot clock trust are complete.
     Complete,
 }
 
@@ -217,9 +227,8 @@ impl Dashboard {
                 }
             }
             (Some(now_utc_minute), RestoreState::Reconciling { saved, started_ms }) => {
-                if is_plausible_midnight_skew(saved.utc_minute, now_utc_minute)
-                    && now_ms.saturating_sub(started_ms) < MIDNIGHT_RESTORE_GRACE_MS
-                {
+                let still_skewed = is_plausible_midnight_skew(saved.utc_minute, now_utc_minute);
+                if still_skewed && now_ms.saturating_sub(started_ms) < MIDNIGHT_RESTORE_GRACE_MS {
                     self.clock.clear_utc_anchor();
                     self.restore_state = RestoreState::Reconciling { saved, started_ms };
                 } else {
@@ -229,6 +238,38 @@ impl Dashboard {
                         sensors.temp_outside,
                         now_ms,
                     ));
+                    if still_skewed {
+                        // Grace expired with unresolved midnight skew: do not commit this
+                        // suspicious timestamp as a trusted rollover anchor or persist it
+                        // until a fresh non-skewed clock observation arrives.
+                        self.clock.clear_utc_anchor();
+                        self.restore_state = RestoreState::AwaitingTrustedClock {
+                            saved_utc_minute: saved.utc_minute,
+                            untrusted_date: sensors.system_date,
+                            untrusted_time: sensors.system_time,
+                        };
+                    }
+                }
+            }
+            (
+                Some(now_utc_minute),
+                RestoreState::AwaitingTrustedClock {
+                    saved_utc_minute,
+                    untrusted_date,
+                    untrusted_time,
+                },
+            ) => {
+                let unchanged_pair =
+                    sensors.system_date == untrusted_date && sensors.system_time == untrusted_time;
+                let still_skewed_same_date = sensors.system_date == untrusted_date
+                    && is_plausible_midnight_skew(saved_utc_minute, now_utc_minute);
+                if unchanged_pair || still_skewed_same_date {
+                    self.clock.clear_utc_anchor();
+                    self.restore_state = RestoreState::AwaitingTrustedClock {
+                        saved_utc_minute,
+                        untrusted_date,
+                        untrusted_time,
+                    };
                 }
             }
             (None, RestoreState::Reconciling { saved, started_ms }) => {
@@ -238,6 +279,7 @@ impl Dashboard {
                     self.restore_state = RestoreState::AwaitingUtc(saved);
                 }
             }
+            (None, RestoreState::AwaitingTrustedClock { .. }) => {}
             (None, state) => {
                 self.restore_state = state;
             }
@@ -249,7 +291,7 @@ impl Dashboard {
         let defer_poll = match self.restore_state {
             RestoreState::AwaitingUtc(_) => now_ms < RESTORE_DEFER_MS,
             RestoreState::Reconciling { .. } => true,
-            RestoreState::Complete => false,
+            RestoreState::AwaitingTrustedClock { .. } | RestoreState::Complete => false,
         };
         if !defer_poll
             && self
@@ -262,7 +304,11 @@ impl Dashboard {
                 self.restore_state = RestoreState::Complete;
                 restore_outcome = Some(RestoreOutcome::DroppedForLiveData);
             }
-            if let Some(utc_minute) = clock.utc_minute {
+            if !matches!(
+                self.restore_state,
+                RestoreState::AwaitingTrustedClock { .. }
+            ) && let Some(utc_minute) = clock.utc_minute
+            {
                 save_trend = Some(SavedTrend {
                     utc_minute,
                     samples: self.trend.samples(),
@@ -294,7 +340,10 @@ impl Dashboard {
     /// or cold-boot midnight reconciliation.
     #[must_use]
     pub const fn has_pending_restore(&self) -> bool {
-        !matches!(self.restore_state, RestoreState::Complete)
+        matches!(
+            self.restore_state,
+            RestoreState::AwaitingUtc(_) | RestoreState::Reconciling { .. }
+        )
     }
 
     fn finalize_restore(

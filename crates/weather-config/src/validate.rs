@@ -14,10 +14,13 @@ use weather_core::sensors::MAX_TOPIC_LEN;
 use crate::error::{ConfigError, sanitize_toml_error};
 use crate::model::{AppConfig, DisplayConfig, MqttConfig, TopicsConfig, WifiConfig};
 
+/// Minimum WPA2-PSK ASCII passphrase length in bytes (IEEE 802.11i).
+pub const MIN_WIFI_PASSWORD_LEN: usize = 8;
+
 /// Maximum IEEE 802.11 WiFi SSID length in bytes (`esp-radio` limit).
 pub const MAX_WIFI_SSID_LEN: usize = 32;
 
-/// Maximum WPA2-PSK WiFi password length in bytes (`esp-radio` limit).
+/// Maximum WPA2-PSK WiFi password length in bytes (`esp-radio` limit; 64 bytes requires raw hex PSK).
 pub const MAX_WIFI_PASSWORD_LEN: usize = 64;
 
 #[derive(Deserialize)]
@@ -87,13 +90,8 @@ pub(crate) fn parse_and_validate_with_path(
 
 fn validate_raw(raw: RawConfig) -> Result<AppConfig, ConfigError> {
     require_non_empty_max_len("wifi.ssid", &raw.wifi.ssid, MAX_WIFI_SSID_LEN)?;
-    if raw.wifi.password.len() > MAX_WIFI_PASSWORD_LEN {
-        return Err(ConfigError::FieldTooLong {
-            field: "wifi.password",
-            max_len: MAX_WIFI_PASSWORD_LEN,
-            actual_len: raw.wifi.password.len(),
-        });
-    }
+    reject_nul("wifi.ssid", &raw.wifi.ssid)?;
+    validate_wifi_password(&raw.wifi.password)?;
 
     parse_broker_uri(&raw.mqtt.broker_uri).map_err(ConfigError::InvalidBrokerUri)?;
     require_non_empty_max_len(
@@ -101,17 +99,14 @@ fn validate_raw(raw: RawConfig) -> Result<AppConfig, ConfigError> {
         &raw.mqtt.client_id,
         MAX_CLIENT_ID_PREFIX_LEN,
     )?;
+    reject_nul("mqtt.client_id", &raw.mqtt.client_id)?;
 
-    require_non_empty_max_len(
-        "topics.temp_outside",
-        &raw.topics.temp_outside,
-        MAX_TOPIC_LEN,
-    )?;
-    require_non_empty_max_len("topics.temp_inside", &raw.topics.temp_inside, MAX_TOPIC_LEN)?;
-    require_non_empty_max_len("topics.humidity", &raw.topics.humidity, MAX_TOPIC_LEN)?;
-    require_non_empty_max_len("topics.illuminance", &raw.topics.illuminance, MAX_TOPIC_LEN)?;
-    require_non_empty_max_len("topics.system_date", &raw.topics.system_date, MAX_TOPIC_LEN)?;
-    require_non_empty_max_len("topics.system_time", &raw.topics.system_time, MAX_TOPIC_LEN)?;
+    validate_topic("topics.temp_outside", &raw.topics.temp_outside)?;
+    validate_topic("topics.temp_inside", &raw.topics.temp_inside)?;
+    validate_topic("topics.humidity", &raw.topics.humidity)?;
+    validate_topic("topics.illuminance", &raw.topics.illuminance)?;
+    validate_topic("topics.system_date", &raw.topics.system_date)?;
+    validate_topic("topics.system_time", &raw.topics.system_time)?;
 
     let min_tz = i32::from(MIN_TIMEZONE_OFFSET_HOURS);
     let max_tz = i32::from(MAX_TIMEZONE_OFFSET_HOURS);
@@ -142,12 +137,18 @@ fn validate_raw(raw: RawConfig) -> Result<AppConfig, ConfigError> {
         .as_deref()
         .and_then(normalize_credential)
         .map(str::to_owned);
+    if let Some(ref u) = username {
+        reject_nul("mqtt.username", u)?;
+    }
     let password = raw
         .mqtt
         .password
         .as_deref()
         .and_then(normalize_credential)
         .map(str::to_owned);
+    if let Some(ref p) = password {
+        reject_nul("mqtt.password", p)?;
+    }
 
     let connect_bytes = connect_packet_len(
         raw.mqtt.client_id.len(),
@@ -185,6 +186,55 @@ fn validate_raw(raw: RawConfig) -> Result<AppConfig, ConfigError> {
             night_window,
         },
     })
+}
+
+fn validate_wifi_password(password: &str) -> Result<(), ConfigError> {
+    if password.is_empty() {
+        return Ok(());
+    }
+    if password.len() > MAX_WIFI_PASSWORD_LEN {
+        return Err(ConfigError::FieldTooLong {
+            field: "wifi.password",
+            max_len: MAX_WIFI_PASSWORD_LEN,
+            actual_len: password.len(),
+        });
+    }
+    reject_nul("wifi.password", password)?;
+    if password.len() < MIN_WIFI_PASSWORD_LEN {
+        return Err(ConfigError::InvalidField {
+            field: "wifi.password",
+            reason: "must be empty (open network), 8..=63 bytes, or 64 hex digits for WPA2-PSK",
+        });
+    }
+    if password.len() == MAX_WIFI_PASSWORD_LEN && !password.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ConfigError::InvalidField {
+            field: "wifi.password",
+            reason: "64-byte WPA2-PSK password must consist strictly of ASCII hex digits",
+        });
+    }
+    Ok(())
+}
+
+fn validate_topic(field: &'static str, topic: &str) -> Result<(), ConfigError> {
+    require_non_empty_max_len(field, topic, MAX_TOPIC_LEN)?;
+    reject_nul(field, topic)?;
+    if topic.bytes().any(|b| matches!(b, b'+' | b'#')) {
+        return Err(ConfigError::InvalidField {
+            field,
+            reason: "MQTT wildcard characters (`+` and `#`) are not supported for exact sensor topics",
+        });
+    }
+    Ok(())
+}
+
+fn reject_nul(field: &'static str, value: &str) -> Result<(), ConfigError> {
+    if value.as_bytes().contains(&0) {
+        return Err(ConfigError::InvalidField {
+            field,
+            reason: "must not contain NUL bytes",
+        });
+    }
+    Ok(())
 }
 
 fn require_non_empty_max_len(

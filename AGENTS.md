@@ -145,9 +145,9 @@ espflash flash --chip esp32c6 --port /dev/cu.usbmodemXXXX --baud 460800 --flash-
 
 ## Common Modifications
 
-- **Add an MQTT topic**: Add key to `config/app_config.toml` + `config/app_config.toml.example` + `crates/weather-config/src/lib.rs` -> extend `TopicMap`, `SensorField`, `SensorState`, and `SensorSnapshot` in `crates/weather-core/src/sensors.rs` -> add subscription & log branch in `src/net/mqtt/{mod.rs, session.rs}` -> render in `crates/weather-ui/src/lib.rs`.
+- **Add an MQTT topic**: Add key to `config/app_config.toml` + `config/app_config.toml.example` + `crates/weather-config/src/{model.rs, validate.rs, codegen.rs}` -> extend `TopicMap`, `SensorField`, `SensorState`, and `SensorSnapshot` in `crates/weather-core/src/sensors/{types.rs, state.rs}` -> add subscription & log branch in `src/net/mqtt/{mod.rs, session.rs}` -> render in `crates/weather-ui/src/{style.rs, renderer.rs}`.
 - **Change brightness levels**: Update `LEVELS`, `BOOT_LEVEL_INDEX`, and `AUTO_LEVEL_INDEX` in `crates/weather-core/src/backlight.rs` and update unit tests.
-- **Adjust display colors/layout**: Edit `REGION_*` and `ANCHOR_*` in `crates/weather-core/src/layout.rs` and `COLOR_*` / `SPEC_*` in `crates/weather-ui/src/lib.rs`, then run host layout, glyph-bounds, and framebuffer tests (`ui_layout` and `renderer`).
+- **Adjust display colors/layout**: Edit `REGION_*` and `ANCHOR_*` in `crates/weather-core/src/layout.rs` and `COLOR_*` / `SPEC_*` in `crates/weather-ui/src/style.rs`, then run host layout, glyph-bounds, and framebuffer tests (`ui_layout` and `renderer`).
 - **Change button behavior**: Edit `src/input/button.rs` (and `UiCommand` in `src/state.rs` / `src/display/task.rs` if adding UI actions), then update `README.md`.
 
 ## Debugging Tips

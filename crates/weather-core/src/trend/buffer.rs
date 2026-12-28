@@ -28,7 +28,8 @@ impl YRange {
 
 /// Converts a temperature in °C to rounded tenths of a degree (half away from zero).
 ///
-/// Returns `None` if `temp_c` is non-finite or outside the `i16` tenths range.
+/// Returns `None` if `temp_c` is non-finite or outside `(i16::MIN + 1)..=i16::MAX`
+/// (`i16::MIN` is reserved as the serialized `None` sentinel in flash trend records).
 #[must_use]
 pub fn temp_to_tenths(temp_c: f32) -> Option<i16> {
     if !temp_c.is_finite() {
@@ -44,7 +45,7 @@ pub fn temp_to_tenths(temp_c: f32) -> Option<i16> {
     } else {
         scaled - 0.5
     };
-    if rounded < f64::from(i16::MIN) || rounded > f64::from(i16::MAX) {
+    if rounded <= f64::from(i16::MIN) || rounded >= f64::from(i16::MAX) + 1.0 {
         return None;
     }
     Some(rounded as i16)
@@ -181,24 +182,31 @@ impl TrendBuffer {
                             self.revision = self.revision.wrapping_add(1);
                             return true;
                         }
-                        if let Some(now_utc) = now_utc_minute
-                            && now_utc > pending_utc
-                        {
-                            let utc_delta = u64::try_from(now_utc - pending_utc).unwrap_or(1);
-                            self.advance_missed_gaps(utc_delta - 1);
-                            self.push(Some(tenths));
-                            self.last_sample_ms = Some(now_ms);
-                            return true;
+                        if let Some(now_utc) = now_utc_minute {
+                            if now_utc > pending_utc {
+                                let utc_delta = u64::from(now_utc.abs_diff(pending_utc));
+                                self.advance_missed_gaps(utc_delta - 1);
+                                self.push(Some(tenths));
+                                self.last_sample_ms = Some(now_ms);
+                                return true;
+                            }
+                            // UTC stepped backwards below `pending_utc`: preserve alignment
+                            // until UTC catches up to `pending_utc` or later.
+                            return false;
                         }
                         if elapsed_ms < TREND_PERIOD_MS {
                             return false;
                         }
                     } else if elapsed_ms < TREND_PERIOD_MS {
                         return false;
-                    } else if let Some(now_utc) = now_utc_minute
-                        && now_utc > pending_utc
-                    {
-                        let utc_delta = u64::try_from(now_utc - pending_utc).unwrap_or(1);
+                    } else if let Some(now_utc) = now_utc_minute {
+                        if now_utc <= pending_utc {
+                            // 60+ monotonic seconds elapsed without UTC advancing past
+                            // `pending_utc` (e.g. a backward clock correction): preserve
+                            // the pending slot until UTC advances.
+                            return false;
+                        }
+                        let utc_delta = u64::from(now_utc.abs_diff(pending_utc));
                         let elapsed_periods = elapsed_ms / TREND_PERIOD_MS;
                         let next_sample_ms = if utc_delta == elapsed_periods {
                             prev_ms.saturating_add(elapsed_periods.saturating_mul(TREND_PERIOD_MS))
