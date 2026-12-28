@@ -1,0 +1,30 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Night-mode window
+In the 100% (auto) level, the device SHALL dim to 1% during the configured night window (`display.night_mode_start_hour:00` to `display.night_mode_end_hour:00` local time in `config/app_config.toml`, whether or not it crosses midnight; equal hours disable night mode) and return to 100% outside it. Other levels SHALL ignore night mode. Selecting the auto level SHALL apply the current local-time brightness immediately without flashing 100% first.
+
+#### Scenario: Window crosses midnight
+- **WHEN** start is 22, end is 8, the level is 100% (auto), and local time is 23:30
+- **THEN** the backlight is at 1%
+
+#### Scenario: Window within one day
+- **WHEN** start is 1, end is 6, the level is 100% (auto), and local time is 12:00
+- **THEN** the backlight is at 100%
+
+#### Scenario: Window within one day, inside
+- **WHEN** start is 1, end is 6, the level is 100% (auto), and local time is 03:00
+- **THEN** the backlight is at 1%
+
+#### Scenario: Fixed level ignores night mode
+- **WHEN** the level is 25% and local time is inside the night window
+- **THEN** the backlight stays at 25%
+
+#### Scenario: Entering auto at night
+- **WHEN** local time is inside the night window and the user presses from 25% to the auto level
+- **THEN** the backlight goes from 25% straight to 1%, never 100%
+
+#### Scenario: Entering auto before the time is known
+- **WHEN** no time has been received yet and the user selects the auto level
+- **THEN** the backlight is at 100% until local time is known

@@ -1,0 +1,12 @@
+[target.riscv32imac-unknown-none-elf]
+runner = "espflash flash --flash-size 8mb --partition-table partitions.csv --monitor"
+rustflags = [
+  "-C", "link-arg=-Tlinkall.x",
+  "-C", "force-frame-pointers",
+]
+
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[env]
+ESP_LOG = "info"

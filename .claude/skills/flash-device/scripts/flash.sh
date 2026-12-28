@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build (ESP-IDF 6.1 in Docker) and flash ESP32-C6 weather station firmware.
-# Docker on macOS can't reach USB serial, so the build runs in a container and
-# esptool (via uvx) flashes from the host.
+# Build (native Rust no_std) and flash ESP32-C6 weather station firmware via espflash.
 set -euo pipefail
 
-IDF_IMAGE="${IDF_IMAGE:-espressif/idf:v6.1}"
-BUILD_VOLUME="${BUILD_VOLUME:-idf61-build}"   # named volume: incremental rebuilds, no host build/
 CHIP="esp32c6"
 BAUD=460800
+FLASH_SIZE="8mb"
+PARTITION_TABLE="partitions.csv"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+ELF_PATH="${TARGET_DIR}/riscv32imac-unknown-none-elf/release/esp-weather-display"
 
 PORT=""
 MONITOR_SECS=0
@@ -17,9 +17,9 @@ usage() {
   cat <<'EOF'
 Usage: flash.sh [--port /dev/cu.usbmodemXXXX] [--monitor [SECONDS]]
 
-Builds this project with ESP-IDF 6.1 in Docker and flashes it with esptool.
+Builds this Rust no_std firmware with `cargo build --release` and flashes it to
+the Waveshare ESP32-C6-LCD-1.47 (8 MB flash) with `espflash`.
 --monitor captures the serial log for SECONDS (default 20) after a reset and prints it.
-Set IDF_PATH to a local ESP-IDF 6.x install to build/flash with idf.py instead of Docker.
 EOF
 }
 
@@ -27,6 +27,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --port)
       PORT="${2:-}"
+      if [[ -z "$PORT" ]]; then
+        echo "--port requires a serial device path" >&2
+        exit 2
+      fi
       shift 2
       ;;
     --monitor)
@@ -79,52 +83,68 @@ if [[ ! -e "$PORT" ]]; then
   exit 1
 fi
 
+command -v cargo >/dev/null || { echo "cargo not found in PATH" >&2; exit 1; }
+command -v espflash >/dev/null || { echo "espflash not found (install with: brew install espflash or cargo install espflash --locked)" >&2; exit 1; }
+
 cd "$PROJECT_ROOT"
 echo "Project: $PROJECT_ROOT"
 echo "Port:    $PORT"
+echo "Build:   cargo build --release (riscv32imac-unknown-none-elf)"
 
-if [[ -n "${IDF_PATH:-}" && -f "$IDF_PATH/export.sh" ]]; then
-  echo "Build:   local ESP-IDF at $IDF_PATH"
-  # shellcheck disable=SC1091
-  source "$IDF_PATH/export.sh" >/dev/null
-  idf.py -p "$PORT" build flash
-else
-  command -v docker >/dev/null || { echo "docker not found (or set IDF_PATH to a local ESP-IDF 6.x)" >&2; exit 1; }
-  command -v uvx >/dev/null || { echo "uvx not found (needed to run esptool)" >&2; exit 1; }
-  echo "Build:   $IDF_IMAGE (docker volume $BUILD_VOLUME)"
+cargo build --release
 
-  OUT="$(mktemp -d)"
-  trap 'rm -rf "$OUT"' EXIT
-  # Build, then copy flash_args + referenced .bin files out of the volume
-  docker run --rm -v "$PROJECT_ROOT":/project -v "$BUILD_VOLUME":/tmp/build -v "$OUT":/out -w /project "$IDF_IMAGE" \
-    bash -c 'idf.py -B /tmp/build build >/tmp/build.log 2>&1 || { tail -60 /tmp/build.log; exit 1; }
-             grep -E "warning:|Project build complete|binary size" /tmp/build.log | grep -v "^--" || true
-             cd /tmp/build && cp flash_args /out/ && tar cf - $(grep -o "[^ ]*\.bin" flash_args) | tar xf - -C /out' \
-    2>&1 | grep -v -E '^(Checking|Python |"python3"|Activating|Setting IDF_PATH|\* |Done!|Go to|  idf.py build|$)'   # drop image's export.sh banner
-
-  (cd "$OUT" && uvx esptool --chip "$CHIP" -p "$PORT" -b "$BAUD" \
-      --before default-reset --after hard-reset write-flash $(tr '\n' ' ' < flash_args)) \
-    | grep -v -E "^Writing at "
+if [[ ! -f "$ELF_PATH" ]]; then
+  echo "Built ELF not found at $ELF_PATH" >&2
+  exit 1
 fi
+
+if [[ ! -f "$PARTITION_TABLE" ]]; then
+  echo "Partition table not found at $PARTITION_TABLE" >&2
+  exit 1
+fi
+
+espflash flash \
+  --chip "$CHIP" \
+  --port "$PORT" \
+  --baud "$BAUD" \
+  --flash-size "$FLASH_SIZE" \
+  --partition-table "$PARTITION_TABLE" \
+  --non-interactive \
+  --skip-update-check \
+  "$ELF_PATH"
 
 echo "Flashed: $PORT"
 
 if [[ "$MONITOR_SECS" -gt 0 ]]; then
   echo "--- serial log (${MONITOR_SECS}s after reset) ---"
   # Non-interactive capture: reset via RTS, then read; USB-Serial-JTAG re-enumerates on reset.
-  uvx --with pyserial python - "$PORT" "$MONITOR_SECS" <<'PY'
+  if python3 -c 'import serial' >/dev/null 2>&1; then
+    PY_CMD=(python3)
+  elif command -v uvx >/dev/null 2>&1; then
+    PY_CMD=(uvx --with pyserial python)
+  else
+    echo "pyserial (python3 -m pip install pyserial) or uvx is required for --monitor" >&2
+    exit 1
+  fi
+
+  "${PY_CMD[@]}" - "$PORT" "$MONITOR_SECS" <<'PY'
 import serial, sys, time
 port, secs = sys.argv[1], float(sys.argv[2])
-s = serial.Serial(port, 115200, timeout=0.2)
-s.dtr = False; s.rts = True; time.sleep(0.1); s.rts = False
-s.close()
 end = time.time() + secs
+reset_done = False
 while time.time() < end:
     try:
         s = serial.Serial(port, 115200, timeout=0.2)
+        if not reset_done:
+            s.dtr = False; s.rts = True; time.sleep(0.1); s.rts = False
+            s.close()
+            reset_done = True
+            time.sleep(0.2)
+            continue
         while time.time() < end:
             sys.stdout.write(s.read(4096).decode("utf-8", "replace"))
             sys.stdout.flush()
+        s.close()
     except (serial.SerialException, OSError):
         time.sleep(0.2)
 PY
