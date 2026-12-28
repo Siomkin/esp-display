@@ -1,469 +1,234 @@
 # ESP32-C6 Weather Station Display
 
-A weather station display for ESP32-C6-LCD-1.47 using LVGL, WiFi, and MQTT to show real-time sensor data.
+A pure Rust (`no_std`) weather station firmware for the Waveshare ESP32-C6-LCD-1.47 board, using `esp-hal`, Embassy async tasks, `mipidsi` + `embedded-graphics`, WiFi, and MQTT to display real-time sensor readings and a 2-hour temperature trend.
 
 ## Features
 
-- **WiFi Connectivity**: Connects to your local WiFi network with auto-reconnect
-- **MQTT Integration**: Subscribes to sensor topics (temperature, humidity, illuminance, time/date)
-- **LVGL UI**: Clean interface with color-coded elements displaying:
-  - Current time and date (with configurable timezone, default: Minsk UTC+3)
-  - Outside and inside temperature
-  - Outside temperature trend: line chart, one sample per minute, last 2 hours (resets on reboot)
-  - Humidity percentage
-  - Illuminance (lux)
+- **Pure Rust `no_std` Firmware**: Native builds with Cargo and `espflash` (no ESP-IDF or Docker required), with host-runnable unit tests for all clock, sensor, trend, backlight, and MQTT parsing logic.
+- **WiFi Connectivity**: 2.4 GHz WiFi STA via `esp-radio` + `embassy-net` DHCPv4/DNS with infinite exponential-backoff auto-reconnect (`1s → 2s → 5s → 10s`).
+- **MQTT Integration**: Subscribes to temperature, humidity, illuminance, and UTC date/time topics with per-board MAC-suffixed client ID, optional broker auth, and auto-reconnect.
+- **Flicker-Free Display UI**: Dirty-region offscreen RGB565 renderer showing:
+  - Current local time (`HH:MM`) and uppercase date (`DAY, DD MON`) derived from UTC MQTT topics with configurable timezone offset
+  - Outside and inside temperature (`°C`)
+  - 2-hour outside-temperature trend chart (1 sample/minute, preserving gaps when readings go stale)
+  - Relative humidity (`%`) and illuminance (`lx`)
 - **Button Controls**:
-  - Short press: Cycle backlight brightness (5% → 10% → 25% → 100% with auto night mode → 0% → 1% → 5%)
-  - Long press (≥1s): Toggle RGB LED on/off
-- **Auto Night Mode**: Automatically dims to 1% brightness from 22:00-08:00 (when in 100% auto mode)
-- **Real-time Updates**: UI refreshes every second
+  - Short press (`< 1 s`): Cycle backlight brightness (`5% → 10% → 25% → 100% auto → 0% → 1% → 5%`)
+  - Long press (`≥ 1 s`): Toggle onboard WS2812 RGB rainbow LED on/off
+- **Automatic Night Mode**: Dims the `100%` (auto) backlight level to `1%` during the configured local-time night window (default `22:00–08:00`) without flashing `100%` first.
 
 ## Hardware
 
-- **Board**: Waveshare ESP32-C6-LCD-1.47
-- **Display**: 1.47" ST7789 LCD (172×320 pixels)
+- **Board**: Waveshare ESP32-C6-LCD-1.47 (ESP32-C6FH8 RISC-V RV32IMAC, 8 MB flash)
+- **Display**: 1.47" ST7789 LCD (172×320 native, rotated to 320×172 landscape)
 - **RGB LED**: WS2812 on GPIO 8
 - **Button**: BOOT button on GPIO 9
-- **SD Card**: Slot present, not mounted (SPI bus shared with LCD)
+- **SD Card**: Slot present, unmounted (SPI2 bus shared with LCD; `SD_CS` held high)
 - **Documentation**: [Waveshare Wiki](https://www.waveshare.com/wiki/ESP32-C6-LCD-1.47)
 
 ### GPIO Pinout
 
 | Function | GPIO | Notes |
 |----------|------|-------|
-| LCD MOSI | 6 | SPI |
-| LCD SCLK | 7 | SPI |
-| LCD CS | 14 | |
-| LCD DC | 15 | |
-| LCD RST | 21 | |
-| LCD BL | 22 | PWM backlight |
-| RGB LED | 8 | WS2812 |
+| LCD MOSI | 6 | SPI2 (40 MHz DMA) |
+| LCD SCLK | 7 | SPI2 |
+| LCD CS | 14 | Active-low |
+| LCD DC | 15 | Data/Command |
+| LCD RST | 21 | Active-low |
+| LCD BL | 22 | 13-bit 5 kHz LEDC PWM |
+| RGB LED | 8 | WS2812B (RMT 10 MHz) |
 | BOOT Button | 9 | Active-low, internal pull-up |
-| SD MISO | 5 | SPI |
-| SD CS | 4 | |
+| SD MISO | 5 | Shared SPI2 bus |
+| SD CS | 4 | Held high so inserted SD cards ignore LCD traffic |
 
 ## Quick Start
 
 ### Prerequisites
 
-- ESP-IDF >= 6.0 (tested with 6.1)
-- USB cable for flashing
-- WiFi network (2.4GHz only)
-- MQTT broker running and accessible
+- Rust stable toolchain (`rustup`, MSRV 1.95+)
+- RISC-V target and `espflash`:
+  ```bash
+  rustup target add riscv32imac-unknown-none-elf
+  cargo install espflash --locked
+  ```
+- USB cable connected to the board's native USB Serial/JTAG port
+- 2.4 GHz WiFi network and reachable MQTT broker
 
-### 1. Setup ESP-IDF Environment
+### 1. Configure the Device
 
-```bash
-source ~/esp/v6.1/esp-idf/export.sh
-```
-
-Or build without a local install, using Docker:
-
-```bash
-docker run --rm -v "$PWD":/project -w /project espressif/idf:v6.1 idf.py build
-```
-
-### 2. Configure the Device
-
-All settings live in one gitignored file, so configuring a board never touches tracked files:
+All per-device settings live in one gitignored TOML file (`config/app_config.toml`), validated at compile time by `build.rs`:
 
 ```bash
-cp config/app_config.h.example config/app_config.h
+cp config/app_config.toml.example config/app_config.toml
 ```
 
-Edit `config/app_config.h`: WiFi SSID/password, MQTT broker URI and login, client ID prefix
-(a MAC suffix is appended per board), sensor topics, `TIMEZONE_OFFSET_HOURS`, and night-mode hours.
-The build stops with a clear message if the file is missing.
+Edit `config/app_config.toml` with your WiFi credentials, MQTT broker URI (`mqtt://host[:port]`), optional MQTT username/password (leave empty or omit for anonymous brokers), client ID prefix, topic paths, timezone offset (`-12..=14`), and night-mode hours (`0..=23`).
 
-### 3. Build and Flash
+> **Migrating from the previous C/ESP-IDF firmware?** Copy your values from your local `config/app_config.h` into `config/app_config.toml`. Both files remain in `.gitignore` so credentials are never accidentally staged.
 
-This board uses the ESP32-C6 **native USB Serial/JTAG** (no external USB-UART chip). On macOS the port is typically `/dev/cu.usbmodem*`.
-
-**Option A: Local ESP-IDF 6.x**
-```bash
-idf.py build
-idf.py -p /dev/cu.usbmodem21201 flash monitor
-```
-
-**Option B: No local ESP-IDF (Docker build + esptool flash)**
-```bash
-.claude/skills/flash-device/scripts/flash.sh --monitor 30
-```
-
-**Option C: Flash via USB-JTAG (OpenOCD)** — use when `idf.py flash` fails with `No serial data received` (USB still enumerates, but the serial ACM channel is wedged). BOOT button is not required; JTAG still works in that state:
+### 2. Run Host Tests & Build
 
 ```bash
-idf.py build
+# Run pure domain-logic tests on the host (macOS Apple Silicon; adjust --target on x86_64/Linux)
+cargo test -p weather-core --target aarch64-apple-darwin
 
-openocd -f board/esp32c6-builtin.cfg \
-  -c "program_esp build/bootloader/bootloader.bin 0x0 verify" \
-  -c "program_esp build/partition_table/partition-table.bin 0x8000 verify" \
-  -c "program_esp build/ESP32-C6-LCD-1.47-Test.bin 0x10000 verify reset exit"
+# Lint the firmware and core crate
+cargo clippy -- -D warnings
+cargo clippy -p weather-core --target aarch64-apple-darwin --all-targets -- -D warnings
+
+# Build the release firmware for ESP32-C6
+cargo build --release
 ```
 
-`OPENOCD_SCRIPTS` must be set (ESP-IDF `export.sh` does this). Unplug/replug USB often restores normal serial flashing afterward.
+### 3. Flash and Monitor
 
-Replace `/dev/cu.usbmodem21201` with your actual port:
-- **macOS**: `/dev/cu.usbmodem*` (native USB Serial/JTAG)
-- **Linux**: `/dev/ttyACM*`
-- **Windows**: `COM3`, `COM4`, etc.
+This board uses the ESP32-C6 **native USB Serial/JTAG** interface (`/dev/cu.usbmodem*` on macOS, `/dev/ttyACM*` on Linux, `COM*` on Windows).
 
-### 4. Expected Output
-
+**Option A: Helper script (build + flash + timed serial log capture)**
+```bash
+.claude/skills/flash-device/scripts/flash.sh --monitor 20
 ```
-I (123) MAIN: Initializing hardware...
-I (456) WiFi: WiFi started, connecting...
-I (789) WiFi: Got IP:192.168.1.xxx
-I (890) WiFi: Connected to AP SSID:YourWiFiSSID
-I (912) MAIN: Starting MQTT client...
-I (1234) MQTT: MQTT_EVENT_CONNECTED
-I (1235) MQTT: Subscribed to sensor topics
-I (1456) WeatherUI: Weather station UI initialized
-I (2000) MQTT: Outside temperature: 23.5°C
+
+Specify a port explicitly if multiple boards are connected:
+```bash
+.claude/skills/flash-device/scripts/flash.sh --port /dev/cu.usbmodem21201 --monitor 20
 ```
+
+**Option B: `espflash` directly**
+```bash
+cargo build --release
+espflash flash --chip esp32c6 --port /dev/cu.usbmodem21201 --baud 460800 --flash-size 8mb \
+  target/riscv32imac-unknown-none-elf/release/esp-weather-display --monitor
+```
+
+Exit `espflash` monitor with `Ctrl+C`.
 
 ## Configuration
 
-All user settings are in `config/app_config.h` (gitignored), created from the tracked
-template `config/app_config.h.example`. Nothing else needs editing to set up a board.
-
 ```
 config/
-├── app_config.h.example         # Template (in git)
-└── app_config.h                 # Your settings: WiFi, MQTT, topics, timezone, night mode (gitignored)
+├── app_config.toml.example   # Tracked template with placeholders
+└── app_config.toml           # Your private per-device config (gitignored)
 ```
 
-### Data Format
+`build.rs` watches `config/app_config.toml` and fails fast with a clear error if:
+- `config/app_config.toml` is missing (points to `config/app_config.toml.example`)
+- TOML syntax is invalid or unknown fields are present
+- `wifi.ssid` (1–32 B), `wifi.password` (0–64 B), `mqtt.client_id` (1–41 B), or any `topics.*` (1–127 B) violates length bounds
+- `mqtt.broker_uri` is not a valid `mqtt://host[:port]` URI (port `1..=65535`, default `1883`)
+- `display.timezone_offset_hours` is outside `-12..=14`
+- `display.night_mode_start_hour` or `display.night_mode_end_hour` is outside `0..=23`
 
-| Data Type | Unit | Format | Example |
-|-----------|------|--------|---------|
-| Temperature | Celsius (°C) | Float, 1 decimal | `23.5°C` |
-| Humidity | Percentage (%) | Integer | `Hum: 57%` |
-| Illuminance | Lux (lx) | Integer | `1234 lx` |
-| Time | 24-hour | HH:MM | `12:45` |
-| Date | Uppercase | DAY, DD MON | `MON, 15 JAN` |
-
-### Update Frequency
-
-- **UI Refresh**: 1 second
-- **LVGL**: esp_lvgl_port task, 30ms refresh period; labels redraw only when their text changes
-- **MQTT**: Real-time (event-driven)
-- **Button Debounce**: 50ms
+Setting `mqtt.username` and `mqtt.password` to `""` (or omitting them) configures anonymous MQTT connections without sending empty credential fields.
 
 ## Button Controls
 
 ### BOOT Button (GPIO 9)
 
-#### Short Press (< 1 second)
-Cycles through backlight brightness levels:
-1. **5%** (default on boot) - Fixed brightness
-2. **10%** - Fixed
-3. **25%** - Fixed
-4. **100%** - Auto mode with night mode
-5. **0%** - Display off
-6. **1%** - Very dim, fixed
-7. Cycles back to 5%
+Buttons respond immediately after the first frame is shown, regardless of WiFi or MQTT status.
 
-#### Long Press (≥ 1 second)
-Toggles RGB LED on/off (default: off on boot)
+#### Short Press (`< 1 second`)
+Cycles through backlight brightness levels:
+1. **5%** (default on boot, duty `409/8191`)
+2. **10%** (fixed)
+3. **25%** (fixed)
+4. **100%** (auto night mode)
+5. **0%** (off, duty `0/8191`)
+6. **1%** (very dim, duty `81/8191`)
+7. Wraps back to **5%**
+
+#### Long Press (`≥ 1 second`)
+Toggles the onboard WS2812 RGB rainbow animation on or off (off by default at boot).
 
 ### Automatic Night Mode
 
-When backlight is set to **100% (auto mode)**:
-- **Night (22:00-08:00)**: Automatically dims to 1%
-- **Day (08:00-22:00)**: Restores previous brightness
-
-At other brightness levels (0%, 1%, 5%, 10%, 25%), brightness stays fixed.
-
-### Implementation Details
-
-- **Debounce Time**: 50ms
-- **Long Press Threshold**: 1000ms
-- **Button Type**: Active-low with internal pull-up
-- **Interrupt-driven**: Efficient handling on press/release
-- **Debouncing**: edge interrupt wakes a task that samples the settled level after 50ms
+When set to **100% (auto)**:
+- Inside `[night_mode_start_hour:00, night_mode_end_hour:00)` local time: dims to **1%**
+- Outside the window (or before local time is known): **100%**
+- Entering auto during night mode applies **1%** immediately without flashing **100%**
+- Windows work both crossing midnight (e.g. `22` to `8`) and within a single day (e.g. `1` to `6`); equal start and end hours disable night mode
+- All other levels (`0%`, `1%`, `5%`, `10%`, `25%`) ignore night mode
 
 ## Display Layout
 
 ```
 ┌─────────────────────────────────────┐
-│ 12:45          (white)      23.5°C  │ (gold, 48pt)
-│ MON, 15 JAN    (cyan)       22.1°C  │ (orange, 28pt)
-│                                     │
-│                                     │
-│ Hum: 57%       (white)      1234 lx │ (white, 32pt)
+│ 12:45          (white)      23.5°C  │ (gold)
+│ MON, 15 JAN    (cyan)       22.1°C  │ (orange)
+│ ~~~~~~~~ (gold trend line)          │ outside temp, 1 sample/min, last 2h
+│ Hum: 57%       (white)      1234 lx │ (white)
 └─────────────────────────────────────┘
 ```
 
-### Display Elements
+### Data Formats & Staleness
 
-- **Top Left**: Time (HH:MM, white, 48pt) and Date (DAY, DD MON, cyan, 20pt)
-- **Top Right**: Outside Temperature (gold, 48pt) and Inside Temperature (orange, 28pt)
-- **Bottom Left**: Humidity percentage (white, 20pt)
-- **Bottom Right**: Illuminance in lux (white, 32pt)
-- **Background**: Black
-- **Missing or stale data**: a sensor with no update for 5 minutes shows `--` (`--°C`, `Hum: --%`,
-  `-- lx`) and leaves a gap in the trend. The clock keeps counting between time messages and shows
-  `--:--` only after 1 hour without one; before a date arrives it still applies the timezone offset.
-
-### Color Scheme
-
-| Element | Color | RGB Values |
-|---------|-------|------------|
-| Time | White | 255, 255, 255 |
-| Date | Cyan | 0, 200, 255 |
-| Outside Temp | Gold | 255, 215, 0 |
-| Inside Temp | Orange | 255, 165, 0 |
-| Humidity | White | 255, 255, 255 |
-| Illuminance | White | 255, 255, 255 |
-| Background | Black | 0, 0, 0 |
+| Element | Color | Format | Placeholder | Stale After |
+|---------|-------|--------|-------------|-------------|
+| Time | White | `HH:MM` (local) | `--:--` | 60 min (counts in between) |
+| Date | Cyan `(0, 200, 255)` | `DAY, DD MON` | `---, -- ---` | 25 h (preserves prior text) |
+| Outside Temp | Gold `(255, 215, 0)` | `%.1f°C` | `--°C` | 5 min |
+| Inside Temp | Orange `(255, 165, 0)` | `%.1f°C` | `--°C` | 5 min |
+| Humidity | White | `Hum: %.0f%` | `Hum: --%` | 5 min |
+| Illuminance | White | `%.0f lx` | `-- lx` | 5 min |
+| Trend Chart | Gold `(255, 215, 0)` | 120 × 1-min samples | Gaps for missing/stale | 5 min (via outside temp) |
 
 ## Project Structure
 
 ```
-main/
-├── button_handler.c/h   # Button control (backlight, RGB)
-├── LCD_Driver/          # ST7789 display driver
-├── LVGL_Driver/         # LVGL integration
-├── LVGL_UI/             # Weather station UI
-├── RGB/                 # RGB LED control (WS2812)
-├── SD_Card/             # SPI bus init (shared with LCD); SD card not mounted
-├── Wireless/
-│   ├── wifi_connect.c/h # WiFi connection manager
-│   └── mqtt_handler.c/h # MQTT client implementation
-└── main.c               # Main application entry point
+Cargo.toml                  # Two-crate Cargo workspace
+.cargo/config.toml          # RISC-V target, linkall.x, espflash runner
+build.rs                    # Compile-time config/app_config.toml parser & validator
+config/
+└── app_config.toml.example # Per-device configuration template
+crates/weather-core/        # Pure no_std host-testable domain logic
+├── src/
+│   ├── backlight.rs        # Level cycle, 13-bit PWM duty math, night-mode logic
+│   ├── clock.rs            # UTC parsing, Gregorian calendar math, counting, rollover
+│   ├── mqtt.rs             # URI parser & MAC-suffixed client ID formatter
+│   ├── sensors.rs          # Topic dispatch, strict float validation, staleness, formatting
+│   ├── text.rs             # Stack-allocated UTF-8 string helper
+│   └── trend.rs            # 120-sample shift ring buffer & auto-scaled Y range
+└── tests/spec_parity.rs    # Cross-module OpenSpec parity tests
+src/                        # ESP32-C6 firmware
+├── main.rs                 # Boot sequence & Embassy task spawning
+├── config.rs               # Generated compile-time config constants
+├── state.rs                # Inter-task mutex, command channel, RGB toggle signal
+├── display/                # ST7789 SPI2 DMA, 13-bit LEDC backlight, dirty-region UI, ui_task
+├── input/                  # Debounced GPIO 9 BOOT button task
+├── led/                    # GPIO 8 WS2812 RMT rainbow animation task
+└── net/                    # esp-radio WiFi STA, embassy-net stack, mountain-mqtt client
 ```
-
-## Dependencies
-
-Managed via `main/idf_component.yml`:
-- **ESP-IDF**: >= 6.0
-- **LVGL**: ~9.6.0 (UI library)
-- **esp_lvgl_port**: ^2.9.0 (LVGL task, tick, display flush)
-- **led_strip**: ^3.0.3 (WS2812 control)
-- **mqtt**: ^1.1.0 (moved out of ESP-IDF in v6.0)
-
-Built-in ESP-IDF components:
-- wifi
-- nvs_flash
-- esp_timer
-- driver (GPIO, SPI, LEDC)
-
-## Troubleshooting
-
-### WiFi Connection Issues
-
-**Symptoms**: WiFi won't connect, timeout errors, or display stops updating after router reboot
-
-**Solutions**:
-- Verify WiFi settings in `config/app_config.h`
-- Ensure network is 2.4GHz (ESP32 doesn't support 5GHz)
-- Check network is in range
-- Monitor serial output for connection status (`[WiFi]` tag) — reconnect retries forever with backoff
-- After a router reboot or AP firmware update, data should resume within ~10–30s once the AP is back
-- Verify SSID and password are correct
-
-### MQTT Not Receiving Data
-
-**Symptoms**: No sensor data on display (`--` values or `--:--` clock), MQTT connection fails
-
-**Solutions**:
-- Verify broker URI in `config/app_config.h`
-- Check topic names in `config/app_config.h` match your setup
-- Ensure broker is accessible from ESP32 network
-- Confirm WiFi is connected (`Got IP` in serial) — MQTT auto-reconnects after WiFi recovers
-- Test broker with: `mosquitto_sub -h BROKER_IP -t '#' -v`
-- Check MQTT logs in serial output with tag `[MQTT]`
-- One field shows `--` while others update: that topic has been silent for 5+ minutes (check the sensor)
-
-### Display Issues
-
-**Symptoms**: Display blank, no backlight, wrong colors
-
-**Solutions**:
-- Check backlight level (press BOOT button to cycle)
-- Verify ST7789 connections (see GPIO pinout)
-- Ensure LVGL is properly initialized
-- Check serial output for initialization errors
-- Verify power supply is adequate (USB should be sufficient)
-
-### Button Not Working
-
-**Symptoms**: Button presses don't change backlight or RGB
-
-**Solutions**:
-- Verify GPIO 9 connection
-- Check debounce timing (50ms)
-- Monitor serial output for button events with tag `[BUTTON]`
-- Ensure button task is running (priority 10)
-
-### RGB LED Issues
-
-**Symptoms**: RGB LED doesn't turn on or shows wrong colors
-
-**Solutions**:
-- Long press button to toggle RGB on
-- Verify WS2812 connection to GPIO 8
-- Check power supply (WS2812 can draw significant current)
-- Ensure `rgb_enabled` in `main/RGB/RGB.c` is toggled (long press)
-
-### Flash / Serial Connection Issues
-
-**Symptoms**: `Failed to connect to ESP32-C6: No serial data received` while the board still appears as Espressif `USB JTAG/serial debug unit`
-
-**Cause**: The USB serial (ACM) channel can stop responding while USB-JTAG still works. Holding BOOT is not required for this board’s native USB.
-
-**Solutions**:
-- Unplug and replug the USB cable, then retry `idf.py -p PORT flash`
-- Flash over USB-JTAG instead (see Option C in Quick Start)
-- Confirm nothing else has the port open (`lsof /dev/cu.usbmodem*`)
-- Prefer the `cu.*` device on macOS (not `tty.*`)
-
-### Build Errors
-
-**Symptoms**: Compilation fails, missing dependencies
-
-**Solutions**:
-- Source ESP-IDF environment: `source ~/esp/v6.1/esp-idf/export.sh`
-- Verify target is set to esp32c6: `idf.py set-target esp32c6`
-- Clean build: `idf.py fullclean && idf.py build`
-- Check all files are in correct locations
-- If the project path moved, update local paths in `dependencies.lock` or regenerate it
-- Verify `dependencies.lock` is present
-
-### Memory Issues
-
-**Symptoms**: Heap allocation failures, crashes
-
-**Solutions**:
-- Monitor free heap: `ESP_LOGI(TAG, "Free heap: %" PRIu32, esp_get_free_heap_size());`
-- Check for memory leaks in custom code
-- Reduce LVGL buffer sizes if needed
-- Verify partition table has adequate space
 
 ## Testing MQTT Topics
 
-Test your MQTT broker separately:
+Verify broker publishing independently with `mosquitto_sub` / `mosquitto_pub`:
 
 ```bash
 # Subscribe to all topics
 mosquitto_sub -h 192.168.1.100 -t '#' -v
 
-# Publish test data
+# Publish sample readings
 mosquitto_pub -h 192.168.1.100 -t '/devices/outside-sensor/controls/temperature' -m '23.5'
+mosquitto_pub -h 192.168.1.100 -t '/devices/inside-sensor/controls/temperature' -m '22.1'
 mosquitto_pub -h 192.168.1.100 -t '/devices/humidity-sensor/controls/humidity' -m '57'
-mosquitto_pub -h 192.168.1.100 -t '/devices/system_time/controls/current_time' -m '12:45:30'
-mosquitto_pub -h 192.168.1.100 -t '/devices/system_time/controls/current_date' -m '2025-01-15'
+mosquitto_pub -h 192.168.1.100 -t '/devices/light-sensor/controls/illuminance' -m '1234'
+mosquitto_pub -h 192.168.1.100 -t '/devices/system_time/controls/current_time' -m '12:45:00'
+mosquitto_pub -h 192.168.1.100 -t '/devices/system_time/controls/current_date' -m '2026-01-15'
 ```
 
-## Useful Commands
+## Troubleshooting
 
-No local ESP-IDF: build in Docker and flash with esptool (build dir lives in the `idf61-build` Docker volume, not in host `build/`):
-
-```bash
-# Build, flash, and print 30s of serial log
-.claude/skills/flash-device/scripts/flash.sh --monitor 30
-```
-
-With a local ESP-IDF 6.x (`source ~/esp/v6.1/esp-idf/export.sh`):
-
-```bash
-# Build only
-idf.py build
-
-# Flash (rebuilds first if needed) — serial / USB ACM
-idf.py -p PORT flash
-
-# Flash via USB-JTAG when serial connect fails (needs host build/ from `idf.py build`)
-openocd -f board/esp32c6-builtin.cfg \
-  -c "program_esp build/bootloader/bootloader.bin 0x0 verify" \
-  -c "program_esp build/partition_table/partition-table.bin 0x8000 verify" \
-  -c "program_esp build/ESP32-C6-LCD-1.47-Test.bin 0x10000 verify reset exit"
-
-# Monitor only
-idf.py -p PORT monitor
-
-# Build, flash, and monitor
-idf.py -p PORT flash monitor
-
-# Clean build
-idf.py fullclean
-idf.py build
-
-# Edit config interactively (changes to sdkconfig are picked up by the next build)
-idf.py menuconfig
-
-# Apply changed sdkconfig.defaults (only used when sdkconfig doesn't exist; fullclean keeps sdkconfig)
-rm sdkconfig && idf.py reconfigure
-
-# Set target (already esp32c6; deletes sdkconfig and build/)
-idf.py set-target esp32c6
-```
-
-Exit the monitor with `Ctrl+]`.
-
-## Customization
-
-### Change Display Colors
-
-Edit `main/LVGL_UI/weather_station_ui.c`:
-```c
-lv_obj_set_style_text_color(label, lv_color_make(R, G, B), 0);
-```
-
-### Add New MQTT Topic
-
-1. Add define to `config/app_config.h` (and `config/app_config.h.example` so others get it):
-   ```c
-   #define MQTT_TOPIC_NEW "/path/to/topic"
-   ```
-
-2. Subscribe in `main/Wireless/mqtt_handler.c`:
-   ```c
-   esp_mqtt_client_subscribe(mqtt_client, MQTT_TOPIC_NEW, 0);
-   ```
-
-3. Parse in `mqtt_event_handler()` (`topic` is a NUL-terminated copy):
-   ```c
-   } else if (strcmp(topic, MQTT_TOPIC_NEW) == 0) {
-       // Handle new data
-   }
-   ```
-
-4. Add field to `sensor_data_t` structure
-
-5. Update UI in `main/LVGL_UI/weather_station_ui.c`
-
-### Change Brightness Levels
-
-Edit `main/LVGL_UI/weather_station_ui.c` → `weather_station_cycle_backlight()`:
-- Modify `switch` cases
-- Update modulo value: `backlight_level = (backlight_level + 1) % N;`
-
-### Change Timezone or Night Mode
-
-Edit `config/app_config.h`:
-```c
-#define TIMEZONE_OFFSET_HOURS  5   // For UTC+5
-#define NIGHT_MODE_START_HOUR  23
-#define NIGHT_MODE_END_HOUR    7
-```
+- **Build fails with missing config**: Run `cp config/app_config.toml.example config/app_config.toml` and fill in your settings.
+- **WiFi won't connect**: Confirm 2.4 GHz network, check `[wifi]` in `config/app_config.toml`, and inspect serial logs (`WiFi:` lines). Reconnect retries forever (`1s → 2s → 5s → 10s`).
+- **MQTT shows `--` placeholders**: Verify `[mqtt]` broker URI/auth and `[topics]` paths in `config/app_config.toml`. Rebuild with `ESP_LOG=info,esp_weather_display::net::mqtt=debug cargo build --release` to inspect raw received payloads.
+- **Display blank**: Short-press the BOOT button to cycle out of `0%` brightness and check boot logs for `ST7789 initialized`.
+- **RGB LED won't turn on**: Long-press (`≥ 1 s`) the BOOT button to toggle it.
+- **`espflash` cannot connect to port**: Ensure no other monitor holds `/dev/cu.usbmodem*` (`lsof /dev/cu.usbmodem*`), unplug/replug USB, and pass `--port /dev/cu.usbmodemXXXX` explicitly.
 
 ## Security Notes
 
-- `config/app_config.h` is in `.gitignore` - **never commit it!**
-- Always use `config/app_config.h.example` as template for new setups
-- Consider using MQTT over TLS for production deployments
-- Multiple boards are fine: each gets a unique MQTT client ID from its MAC
-
-## Performance
-
-- **LVGL Refresh**: 30ms period, redraws only changed labels (LCD SPI at 40MHz)
-- **UI Update Rate**: 1 Hz (1 second)
-- **Button Response**: ~50ms (debounced)
-- **RGB Animation**: 50 FPS (20ms per frame)
-- **MQTT**: Event-driven (no polling overhead)
-- **Free Heap**: ~200KB typical (monitor with `esp_get_free_heap_size()`)
+- `config/app_config.toml` (and legacy `config/app_config.h`) are in `.gitignore` — **never commit credentials**.
+- Each board appends the last 3 bytes of its WiFi station MAC (`{client_id}-{mac3}`) so multiple boards can share one config without kicking each other off the broker.
 
 ## License
 
@@ -471,4 +236,4 @@ SPDX-License-Identifier: CC0-1.0
 
 ---
 
-**For AI assistants**: See `AGENTS.md` for detailed implementation context.
+**For AI assistants**: See [`AGENTS.md`](AGENTS.md) for concise architecture and development context.

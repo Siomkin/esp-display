@@ -1,0 +1,36 @@
+# Per-device configuration for the ESP32-C6 weather station.
+#
+# Setup:
+#   cp config/app_config.toml.example config/app_config.toml
+#   # then edit config/app_config.toml
+#
+# config/app_config.toml is gitignored: keep your credentials, broker, topics,
+# and display preferences there, and never edit tracked files to configure a device.
+
+[wifi]
+ssid = "YourWiFiSSID"
+password = "YourPassword"
+
+[mqtt]
+broker_uri = "mqtt://192.168.1.100:1883"
+username = "" # Optional: leave empty or omit if not required
+password = "" # Optional: leave empty or omit if not required
+# Prefix; the last 3 MAC bytes are appended (e.g. "wirenboard-a1b2c3") so each board is unique
+client_id = "wirenboard"
+
+[topics]
+temp_outside = "/devices/outside-sensor/controls/temperature"
+temp_inside = "/devices/inside-sensor/controls/temperature"
+humidity = "/devices/humidity-sensor/controls/humidity"
+illuminance = "/devices/light-sensor/controls/illuminance"
+# Time and date published by the controller (UTC, "YYYY-MM-DD" and "HH:MM")
+system_date = "/devices/system_time/controls/current_date"
+system_time = "/devices/system_time/controls/current_time"
+
+[display]
+# UTC offset in hours added to the MQTT time (Minsk = UTC+3; allowed range -12..=14)
+timezone_offset_hours = 3
+# Night mode (backlight 1% in the 100% "auto" level): active from start:00 until end:00 local time.
+# Any window works, crossing midnight (22-8) or not (1-6); start == end disables night mode. Range: 0..=23.
+night_mode_start_hour = 22
+night_mode_end_hour = 8

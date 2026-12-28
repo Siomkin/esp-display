@@ -24,7 +24,7 @@ The backlight PWM duty cycle SHALL be the named percentage of full scale, within
 - **THEN** the PWM duty is 0
 
 ### Requirement: Night-mode window
-In the 100% (auto) level, the device SHALL dim to 1% during the configured night window. It SHALL return to 100% outside the window. The window starts at `NIGHT_MODE_START_HOUR:00` and ends at `NIGHT_MODE_END_HOUR:00` local time, and SHALL be correct whether or not it crosses midnight. At every other level, night mode SHALL NOT change the brightness. When the user selects the auto level, the device SHALL apply the brightness for the current local time immediately. It SHALL NOT show 100% first and dim afterwards.
+In the 100% (auto) level, the device SHALL dim to 1% during the configured night window (`display.night_mode_start_hour:00` to `display.night_mode_end_hour:00` local time in `config/app_config.toml`, whether or not it crosses midnight; equal hours disable night mode) and return to 100% outside it. Other levels SHALL ignore night mode. Selecting the auto level SHALL apply the current local-time brightness immediately without flashing 100% first.
 
 #### Scenario: Window crosses midnight
 - **WHEN** start is 22, end is 8, the level is 100% (auto), and local time is 23:30

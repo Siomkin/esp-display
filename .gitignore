@@ -17,6 +17,7 @@
 *.log
 
 # Build artifacts and directories
+target/
 **/build/
 build/
 *.o
@@ -80,6 +81,7 @@ Desktop.ini
 *.sln.docstates
 
 # Local device settings (WiFi, MQTT broker/topics, timezone) - keep private
+config/app_config.toml
 config/app_config.h
 
 # Claude Code per-user settings (shared skills in .claude/skills are committed)

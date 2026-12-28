@@ -17,7 +17,7 @@ Run from the project root:
 .claude/skills/flash-device/scripts/flash.sh --port /dev/cu.usbmodemXXXX
 ```
 
-Use a Bash timeout of at least 600000 ms: a cold Docker build compiles ~2000 files.
+Prerequisites: `rustup target add riscv32imac-unknown-none-elf`, `espflash` (`brew install espflash` or `cargo install espflash --locked`), and a populated gitignored `config/app_config.toml`.
 
 ## Workflow
 
@@ -27,18 +27,17 @@ Use a Bash timeout of at least 600000 ms: a cold Docker build compiles ~2000 fil
    - second device → ask the user to swap boards (usually only one USB-Serial/JTAG port shows)
 2. Run the script. It is the user's explicit request that authorizes flashing; don't flash unasked.
 3. Verify with `--monitor` when the change touches boot, display, WiFi or MQTT. In the log, look for:
-   - crashes: `Guru Meditation`, `abort()`, `assert failed`, boot loops (repeated `rst:`)
-   - errors: lines starting `E (`
-   - healthy: `Weather station UI initialized`, `Got IP`, `MQTT_EVENT_CONNECTED`, sensor values
-4. Report: port, flashed or error, and what the boot log showed (quote error lines).
+   - crashes: `panicked at`, `Backtrace:`, `Guru Meditation`, boot loops (repeated `ESP-ROM:` / `rst:`)
+   - errors/warnings: `ERROR` or repeated `WARN` lines (e.g. WiFi connect or MQTT auth failures)
+   - healthy: `Weather station ready`, `WiFi: acquired IPv4`, `MQTT: connected to broker`, `MQTT: subscribed to all 6 topics`, incoming sensor values
+4. Report: port, flashed or error, and what the boot log showed (quote error lines, never log credentials).
 
 ## How the script works
 
-- Project targets **ESP-IDF 6.1**, not installed on this Mac → builds in Docker `espressif/idf:v6.1`,
-  build dir in named volume `idf61-build` (no host `build/` needed).
-- Copies `flash_args` + `.bin` files out of the volume, flashes with `uvx esptool`
-  (Docker on macOS can't reach USB serial).
-- `--monitor` resets via RTS and reads the port for N seconds with pyserial (via `uvx`);
-  it tolerates the USB re-enumeration on reset. Never run interactive `idf.py monitor`.
-- If `IDF_PATH` points at a local ESP-IDF **6.x**, it runs `idf.py -p PORT build flash` instead.
-  A local ESP-IDF 5.x install is too old for this project.
+- Builds the Rust `no_std` firmware natively via `cargo build --release` for `riscv32imac-unknown-none-elf`
+  (outputs `target/riscv32imac-unknown-none-elf/release/esp-weather-display`).
+- Flashes the Waveshare ESP32-C6-LCD-1.47 (8 MB flash) at 460800 baud with
+  `espflash flash --chip esp32c6 --port PORT --baud 460800 --flash-size 8mb --non-interactive`.
+- `--monitor` resets via RTS and reads 115200 baud serial output for N seconds using `pyserial`
+  (via local `python3` or `uvx --with pyserial python`), tolerating USB-Serial/JTAG re-enumeration.
+  Never run interactive `espflash monitor` from an agent.

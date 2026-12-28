@@ -1,0 +1,7 @@
+[package]
+name = "weather-core"
+version = "0.1.0"
+edition = "2024"
+description = "Pure no_std domain logic for the ESP32-C6 weather station"
+
+[dependencies]
