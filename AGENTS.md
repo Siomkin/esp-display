@@ -1,159 +1,24 @@
-# AI Agent Context - ESP32-C6 Weather Station
+# ESP32-C6 weather station
 
-## Project Overview
+Rust 2024 `no_std` firmware for the Waveshare ESP32-C6-LCD-1.47.
+Cargo defaults to `riscv32imac-unknown-none-elf`. Pass an explicit host target for tests.
 
-- **Type**: Pure Rust `no_std` embedded firmware (`riscv32imac-unknown-none-elf`)
-- **Hardware**: Waveshare ESP32-C6-LCD-1.47 (172×320 ST7789 LCD, WS2812 RGB LED, BOOT button)
-- **Runtime**: `esp-hal` 1.2 + `esp-rtos` 0.4 + Embassy (`embassy-executor`, `embassy-time`, `embassy-sync`, `embassy-net`)
-- **Graphics**: `mipidsi` 0.10 + `embedded-graphics` 0.8 + `u8g2-fonts` 0.9 (dirty-region offscreen RGB565 renderer)
-- **Storage**: `esp-storage` 0.10 + `embedded-storage` 0.3 (256 KB wear-leveled NOR-flash `trend` partition at `0x007C_0000`, reserved in `partitions.csv`)
-- **Networking**: `esp-radio` WiFi STA + `embassy-net` DHCPv4/TCP/DNS + `mountain-mqtt` 0.2
-- **RGB LED**: `esp-hal-smartled` 0.18 + `smart-leds` 0.4 (RMT 10 MHz)
+## Working in this repository
 
-## Workspace Layout
+- Use the [workspace map](README.md#project-structure) to locate code and the [development guide](docs/development.md) for change-specific checks.
+- Check the relevant [OpenSpec contract](openspec/specs/) when changing behavior. The [README](README.md) covers setup, pinout and user-facing behavior.
+- Keep per-device settings in the ignored `config/app_config.toml`. Never log or commit WiFi or MQTT credentials. Update the [example](config/app_config.toml.example) and `crates/weather-config` together when the schema changes.
+- Never run `cargo run` or interactive `espflash monitor` as an agent. For device flashing and timed serial capture, follow the [flash-device skill](.claude/skills/flash-device/SKILL.md).
 
-Four-crate Cargo workspace (`Cargo.toml`, default target `riscv32imac-unknown-none-elf` in `.cargo/config.toml`):
+## Firmware invariants
 
-```
-crates/weather-core/       # Pure no_std library (zero runtime deps, host-testable)
-├── src/
-│   ├── backlight.rs       # Level cycle, 13-bit PWM duty math, night-mode window & immediate auto apply
-│   ├── button.rs          # Debounced button state machine (<1s short press, >=1s long press)
-│   ├── clock/             # types.rs (parsing/Stamped), calendar.rs (Hinnant math, utc_minute), tracker.rs (ClockTracker + midnight rollover)
-│   ├── dashboard.rs       # Unified 1 Hz controller (clock, DisplayBootState, RestoreState, night-mode backlight, trend polling)
-│   ├── layout.rs          # Canonical 320×172 display bounds, 7 non-overlapping dirty regions, 2×150px trend strips, aligned baselines
-│   ├── mqtt/              # uri.rs (mqtt://host[:port], RFC 1035 DNS, client_id, CONNECT budget), session.rs (MQTT 5.0 KeepAlive & Deadline)
-│   ├── rgb.rs             # 192-step rainbow color wheel and animation cadence
-│   ├── sensors/           # types.rs (TopicMap/UpdatedFields/IngestError), state.rs (ingest & 5m staleness), format.rs (display formatting)
-│   ├── text.rs            # FixedStr<N> zero-unsafe stack UTF-8 formatter
-│   ├── trend/             # buffer.rs (120-sample ring, UTC-aligned restore, Y-axis), store.rs + store_tests.rs (256 KB CRC-32 flash ring)
-│   └── wifi.rs            # WiFi STA reconnect backoff schedule & association/DHCP timeouts
-└── tests/                 # Dedicated host test files per domain (backlight, button, clock, dashboard, layout, mqtt, partition_table, rgb, sensors, spec_parity, text, trend, ui_layout, wifi)
+- Set backlight duty to zero before ST7789 `DISPON`. Keep it off until the entire first frame flushes successfully.
+- Commit each dirty-region cache entry only after all its SPI writes succeed. Each flush must fit the 16 KiB scratch buffer. Flush the 300×44 trend chart in two 150×44 strips.
+- Spawn button, RGB, UI and storage tasks before WiFi initialization so controls work offline. Only `ui_task` owns the display, LEDC, `Dashboard` and `WeatherUi` at runtime.
+- Keep `TrendPersistence` in `storage_task`. Send coalesced snapshots via `TrendSaveSignal`. Preserve the 256 KiB `trend` partition and never erase the sector holding the newest valid snapshot during recovery. Handle I/O errors without panicking.
+- Hold SD_CS (GPIO 4) high on shared SPI2. Respect the 72 KiB heap budget. Keep `[profile.dev.package.esp-radio]` at `opt-level = 3` for debug WiFi timing.
 
-crates/weather-ui/         # Hardware-independent no_std dirty-region RGB565 renderer (host-testable)
-├── src/                   # blitter.rs (RegionBlitter/RegionSurface), style.rs (palette/fonts/optical_anchor), trend_chart.rs (2-strip trend), renderer.rs (WeatherUi)
-└── tests/renderer.rs      # Full 320×172 framebuffer tests (flush counts, SPI retry, optical min/max X, strip seam continuity)
+## Verification
 
-crates/weather-config/     # Build-time TOML config parser, validator, and Rust codegen (used by build.rs)
-├── src/                   # error.rs (credential-safe errors), model.rs (AppConfig), validate.rs (TOML validation), codegen.rs (Rust const codegen)
-└── tests/config_validation.rs
-
-src/                       # ESP32-C6 firmware binary
-├── main.rs                # Boot sequence (heap -> RGB off -> LCD+LEDC off -> flash scan -> first frame -> 5% BL -> tasks -> WiFi/MQTT)
-├── config.rs              # Includes $OUT_DIR/app_config.rs generated by build.rs
-├── state.rs               # SharedSensors mutex, UiCommandChannel, RgbToggleSignal, TrendSaveSignal
-├── display/
-│   ├── st7789.rs          # SPI2 40 MHz DMA, typed DisplayError, SD_CS GPIO 4 high, Waveshare vendor cmds, BGR + inverted + landscape offset (0,34)
-│   ├── backlight.rs       # 13-bit 5 kHz LEDC PWM on GPIO 22 using exact set_duty_hw()
-│   ├── ui.rs              # Static 16 KB scratch buffer + RegionBlitter impl for St7789Display wrapping weather-ui
-│   └── task.rs            # render_initial_frame() (3× bounded retry, PWM stays 0 on failure) + ui_task exclusively owning display, LEDC, Dashboard, WeatherUi
-├── input/button.rs        # GPIO 9 pull-up, async edge + 50 ms settle debounce delegating to weather_core::button::ButtonTracker
-├── led/rgb.rs             # GPIO 8 WS2812B RMT 10 MHz async, off at boot, weather_core::rgb rainbow, 0% CPU sleep when off
-├── storage/
-│   └── trend_flash.rs     # Dedicated 256 KB `trend` partition (0x007C_0000) via esp-storage NorFlash + async storage_task with latency logs & error backoff
-└── net/
-    ├── wifi.rs            # esp-radio STA (weather_core::wifi backoff), STA MAC extraction, embassy-net runner
-    └── mqtt/              # mountain-mqtt client split into mod.rs (task), transport.rs (DNS/TCP/deadlines), session.rs (MQTT 5.0 keepalive & MaxPacketSize)
-```
-
-## Configuration
-
-- **Private (gitignored)**: `config/app_config.toml` — sole per-device file for `[wifi]`, `[mqtt]`, `[topics]`, and `[display]` (`timezone_offset_hours`, `night_mode_start_hour`, `night_mode_end_hour`).
-- **Tracked template**: `config/app_config.toml.example` — keep updated whenever adding settings.
-- **Validation**: `build.rs` emits `cargo:rerun-if-changed=config/app_config.toml` and fails compilation on missing file, invalid TOML, empty/oversized fields (`ssid <= 32B`, `password <= 64B`, `client_id <= 41B`, `topics <= 127B`), invalid `mqtt://host[:port]` URI, `timezone_offset_hours` outside `-12..=14`, or night hours outside `0..=23`. Empty/omitted `mqtt.username` or `mqtt.password` normalize to `None`.
-- Legacy `config/app_config.h` remains gitignored to prevent accidental commits during migration.
-
-## Build, Test & Flash Commands
-
-Never run interactive `espflash monitor` or `cargo run` from an agent; use `flash.sh --monitor N` for timed log capture.
-
-```bash
-# Host unit & integration tests (all host-testable workspace crates)
-cargo test --workspace --exclude esp-weather-display --target aarch64-apple-darwin
-
-# Lint & formatting checks
-cargo clippy -- -D warnings
-cargo clippy --workspace --exclude esp-weather-display --target aarch64-apple-darwin --all-targets -- -D warnings
-cargo fmt --check
-
-# Native release firmware build (target set in .cargo/config.toml)
-cargo build --release
-
-# Build + flash + 20s non-interactive boot log
-.claude/skills/flash-device/scripts/flash.sh --monitor 20
-
-# Flash directly with espflash
-espflash flash --chip esp32c6 --port /dev/cu.usbmodemXXXX --baud 460800 --flash-size 8mb \
-  --partition-table partitions.csv \
-  target/riscv32imac-unknown-none-elf/release/esp-weather-display
-```
-
-## Key Implementation Contracts
-
-### Display Layout (320×172 Landscape — v2 Aligned 2-Tier Full-Width)
-```
-┌─────────────────────────────────────┐
-│ 12:45          (white)      23.5°C  │ (gold, logisoso38_tf, baseline y=50)
-│ MON, 15 JAN    (#8CEEFF)    22.1°C  │ (orange, logisoso24_tf, baseline y=84)
-│ ~~~~~~~~~~~~~~ (gold trend line) ~~ │ x=10..310, y=90, 300×44 (2×150px strips)
-│ Hum: 57%       (white)      1234 lx │ (white, logisoso24_tf, baseline y=166)
-└─────────────────────────────────────┘
-```
-- **2-Tier Fonts & Optical Alignment**: Primary row (`TIME`, `TEMP_OUT`) uses `u8g2_font_logisoso38_tf`; secondary rows (`DATE`, `TEMP_IN`, `HUMIDITY`, `ILLUMINANCE`) all use `u8g2_font_logisoso24_tf` with shared per-row baselines and optical edge alignment (`weather_ui::optical_anchor`) so leftmost lit pixels sit at exact `x = 10` (even for `'1'`) and rightmost lit pixels sit at exact `x = 309`.
-- **Colors**: Time/Humidity/Illuminance = White; Date = Ice-Cyan `(140, 238, 255)` (`#8CEEFF`); Outside Temp & Trend = Gold `(255, 215, 0)`; Inside Temp = Orange `(255, 165, 0)`; Empty Trend Dashed Midline = Dark Gray `(38, 38, 38)` (`#262626`); Background = Black.
-- **Zero boot flash & transactional retries**: `display::task::render_initial_frame()` retries initial placeholder rendering up to 3 times while LEDC duty is `0`, then enables boot `5%` only if rendering succeeded; otherwise PWM stays `0` in `DisplayBootState::AwaitingFirstFrame` while `ui_task` retries on 1 Hz ticks. `WeatherUi::update` only updates a region's dirty cache after its `RegionBlitter::flush_rect` succeeds (both strips for `REGION_TREND`), so transient SPI errors automatically retry on the next 1 Hz tick.
-- **Dirty regions**: `WeatherUi` (`crates/weather-ui`) redraws and SPI-flushes only regions whose text or trend revision changed. `REGION_TREND` (`300×44`) renders seamlessly in two `150×44` horizontal strips within the existing 16 KB `SCRATCH_PIXELS` buffer.
-
-### Concurrency & Race-Free Backlight
-- `ui_task` exclusively owns `St7789Display`, `BacklightPwm`, `Dashboard`, and `WeatherUi`, multiplexing `Ticker::every(1s)` and `UiCommandChannel::receive()` via `select`. Button presses and 1 Hz night-mode checks cannot race.
-- `storage_task` exclusively owns `TrendPersistence` and receives coalesced snapshots via `TrendSaveSignal` after `ui_task` flushes the LCD, decoupling flash write/erase latency from the 1 Hz display loop.
-- `button_task`, `rgb_task`, `ui_task`, and `storage_task` spawn before WiFi init so button controls work immediately from the first frame even if the AP is unreachable.
-
-### Flash-Persisted 2-Hour Trend (`weather_core::trend_store`, `src/storage/trend_flash.rs`, `partitions.csv`)
-- Persists 256-byte CRC-32-protected snapshots (`magic "WTR1"`, wrapping-safe monotonic `seq`, `utc_minute` since `2000-01-01 00:00 UTC`, 120 × `i16` samples with `i16::MIN` = `None`) in a 1024-slot wear-leveled ring across the dedicated 256 KB `trend` partition (`0x007C_0000..0x0080_0000`, 64 × 4 KB sectors) reserved in `partitions.csv`.
-- Never erases the sector containing the most recent valid snapshot on torn-write recovery; skips dirty slots in the active sector or jumps to the next sector before erasing.
-- On boot, scans for the newest valid `seq`, defers live polling up to 15 s for retained UTC time/date, reconciles the saved history by shifting left by `now_utc_minute - saved_utc_minute` (discarding if `< 0` or `>= 120` min), and fills slot 119 in-place if UTC arrives before the first live temperature within the same minute. Suppresses redundant empty-buffer writes during prolonged sensor outages. Dynamically checks flash capacity and degrades gracefully without panicking on I/O errors.
-
-### Backlight & Night Mode (`weather_core::backlight`)
-- Levels: `[0, 1, 5, 10, 25, 100]` (`BOOT_LEVEL_INDEX = 2` -> 5%, `AUTO_LEVEL_INDEX = 5` -> 100%).
-- Cycle order: `5% → 10% → 25% → 100% (auto) → 0% → 1% → 5%`.
-- 13-bit LEDC duty math: `((8191 * pct) / 100) as u16` (`0% = 0`, `1% = 81`, `5% = 409`, `100% = 8191`).
-- Night window (`[start:00, end:00)` local time): supports crossing midnight (`22..8`), same-day (`1..6`), disabled (`start == end`), unknown hour (`100%`). Entering Auto at night jumps straight to `1%` without flashing `100%`.
-
-### Staleness & Data Flow (`weather_core::sensors`, `clock`, `trend`)
-- Numeric sensors stale after **5 min** (`SENSOR_STALE_MS`) independently -> placeholders `--°C`, `Hum: --%`, `-- lx`; trend records `None` gaps.
-- Clock counts elapsed monotonic seconds between UTC time messages, applies `TIMEZONE_OFFSET_HOURS`, rolls over date via Gregorian math, wraps 24h if date is absent, and shows `--:--` after **60 min** (`CLOCK_STALE_MS`) while preserving the last date and local hour. Date expires after **25 h** (`DATE_STALE_MS`).
-- Non-finite/malformed numeric payloads, empty payloads, topics > 127 B, and payloads > 63 B are dropped without overwriting valid readings.
-
-### Button State Machine (`src/input/button.rs`)
-- Active-low GPIO 9 with internal pull-up: `wait_for_any_edge()` -> `50 ms` settle -> compare settled level -> on release measure hold duration (`< 1000 ms` sends `UiCommand::CycleBacklight`; `>= 1000 ms` signals `RgbToggleSignal`).
-
-## Hardware Pinout
-
-| Function | GPIO | Notes |
-|----------|------|-------|
-| LCD MOSI | 6 | SPI2 (40 MHz DMA) |
-| LCD SCLK | 7 | SPI2 |
-| LCD CS | 14 | Active-low |
-| LCD DC | 15 | Data/Command |
-| LCD RST | 21 | Active-low |
-| LCD BL | 22 | 13-bit 5 kHz LEDC PWM |
-| RGB LED | 8 | WS2812B via RMT 10 MHz |
-| BOOT Button | 9 | Active-low, internal pull-up |
-| SD MISO | 5 | Shared SPI2 bus |
-| SD CS | 4 | Held high (SD slot unmounted) |
-
-## Common Modifications
-
-- **Add an MQTT topic**: Add key to `config/app_config.toml` + `config/app_config.toml.example` + `crates/weather-config/src/{model.rs, validate.rs, codegen.rs}` -> extend `TopicMap`, `SensorField`, `SensorState`, and `SensorSnapshot` in `crates/weather-core/src/sensors/{types.rs, state.rs}` -> add subscription & log branch in `src/net/mqtt/{mod.rs, session.rs}` -> render in `crates/weather-ui/src/{style.rs, renderer.rs}`.
-- **Change brightness levels**: Update `LEVELS`, `BOOT_LEVEL_INDEX`, and `AUTO_LEVEL_INDEX` in `crates/weather-core/src/backlight.rs` and update unit tests.
-- **Adjust display colors/layout**: Edit `REGION_*` and `ANCHOR_*` in `crates/weather-core/src/layout.rs` and `COLOR_*` / `SPEC_*` in `crates/weather-ui/src/style.rs`, then run host layout, glyph-bounds, and framebuffer tests (`ui_layout` and `renderer`).
-- **Change button behavior**: Edit `src/input/button.rs` (and `UiCommand` in `src/state.rs` / `src/display/task.rs` if adding UI actions), then update `README.md`.
-
-## Debugging Tips
-
-- Serial logging uses `esp-println` + `log` over USB Serial/JTAG at 115200 baud.
-- Default log level is controlled at compile time via `ESP_LOG` (e.g. `ESP_LOG=info,esp_weather_display::net::mqtt=debug cargo build --release` to inspect raw MQTT payloads).
-- Heap usage (`esp_alloc::HEAP.free()`) is logged at boot; total allocator size is 72 KB in `src/main.rs`.
-- Remember `[profile.dev.package.esp-radio] opt-level = 3` in `Cargo.toml` is required for WiFi timing in debug builds.
-- OpenSpec behavioral contracts live in `openspec/specs/*/spec.md`.
+Run the [focused checks](docs/development.md#focused-host-tests) for the affected code first.
+For a full pass, follow the [full verification steps](docs/development.md#full-verification).
