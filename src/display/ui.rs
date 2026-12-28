@@ -10,11 +10,16 @@ use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::{FontRenderer, fonts};
 use weather_core::FixedStr;
 use weather_core::clock::{ClockSnapshot, DATE_PLACEHOLDER, TIME_PLACEHOLDER};
+use weather_core::layout::{
+    ALL_REGIONS, ANCHOR_DATE, ANCHOR_HUMIDITY, ANCHOR_ILLUMINANCE, ANCHOR_TEMP_IN, ANCHOR_TEMP_OUT,
+    ANCHOR_TIME, Anchor, REGION_DATE, REGION_HUMIDITY, REGION_ILLUMINANCE, REGION_TEMP_IN,
+    REGION_TEMP_OUT, REGION_TIME, REGION_TREND, RegionRect, SCRATCH_PIXELS, TREND_PAD,
+};
 use weather_core::sensors::{
     HUMIDITY_PLACEHOLDER, ILLUMINANCE_PLACEHOLDER, SensorSnapshot, TEMP_PLACEHOLDER,
     format_humidity, format_illuminance, format_temperature,
 };
-use weather_core::trend::{TREND_CAPACITY, TrendBuffer};
+use weather_core::trend::{TrendBuffer, project_point};
 
 use crate::display::st7789::St7789Display;
 
@@ -29,33 +34,21 @@ const COLOR_CYAN: Rgb565 = rgb888(0, 200, 255);
 const COLOR_GOLD: Rgb565 = rgb888(255, 215, 0);
 const COLOR_ORANGE: Rgb565 = rgb888(255, 165, 0);
 
-// Seven non-overlapping screen regions on the 320×172 landscape panel:
-//   TIME        (10..144,   8..54)   = 134×46 (6,164 px)
-//   TEMP_OUT    (146..310,  8..54)   = 164×46 (7,544 px)
-//   DATE        (14..180,  58..84)   = 166×26 (4,316 px)
-//   TEMP_IN     (188..310, 64..94)   = 122×30 (3,660 px)
-//   TREND       (10..185,  88..134)  = 175×46 (8,050 px — largest region: 16,100 bytes)
-//   HUMIDITY    (10..146, 143..168)  = 136×25 (3,400 px)
-//   ILLUMINANCE (150..310, 135..168) = 160×33 (5,280 px)
-const REGION_TIME: Rectangle = Rectangle::new(Point::new(10, 8), Size::new(134, 46));
-const REGION_TEMP_OUT: Rectangle = Rectangle::new(Point::new(146, 8), Size::new(164, 46));
-const REGION_DATE: Rectangle = Rectangle::new(Point::new(14, 58), Size::new(166, 26));
-const REGION_TEMP_IN: Rectangle = Rectangle::new(Point::new(188, 64), Size::new(122, 30));
-const REGION_TREND: Rectangle = Rectangle::new(Point::new(10, 88), Size::new(175, 46));
-const REGION_HUMIDITY: Rectangle = Rectangle::new(Point::new(10, 143), Size::new(136, 25));
-const REGION_ILLUMINANCE: Rectangle = Rectangle::new(Point::new(150, 135), Size::new(160, 33));
+const fn to_rect(r: RegionRect) -> Rectangle {
+    Rectangle::new(Point::new(r.x, r.y), Size::new(r.width, r.height))
+}
 
-/// Maximum scratch buffer capacity in pixels (16 KB SRAM, <= 20 KB budget).
-const SCRATCH_PIXELS: usize = 8192;
+const fn to_point(a: Anchor) -> Point {
+    Point::new(a.x, a.y)
+}
 
 const _: () = {
-    assert!(134 * 46 <= SCRATCH_PIXELS);
-    assert!(164 * 46 <= SCRATCH_PIXELS);
-    assert!(166 * 26 <= SCRATCH_PIXELS);
-    assert!(122 * 30 <= SCRATCH_PIXELS);
-    assert!(175 * 46 <= SCRATCH_PIXELS);
-    assert!(136 * 25 <= SCRATCH_PIXELS);
-    assert!(160 * 33 <= SCRATCH_PIXELS);
+    let mut i = 0;
+    while i < ALL_REGIONS.len() {
+        assert!(ALL_REGIONS[i].fits_in_display());
+        assert!(ALL_REGIONS[i].area() <= SCRATCH_PIXELS);
+        i += 1;
+    }
 };
 
 // Proportional `_tf` fonts (include U+00B0 `°` degree symbol) in a 4-tier visual hierarchy.
@@ -63,9 +56,6 @@ const FONT_LARGE: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso38
 const FONT_ILLUM: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso28_tf>();
 const FONT_INSIDE: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso24_tf>();
 const FONT_SMALL: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso18_tf>();
-
-/// Trend plot padding on all four sides to leave room for half of each 4×4 sample dot.
-const TREND_PAD: i32 = 2;
 
 static SCRATCH_STORAGE: StaticCell<[Rgb565; SCRATCH_PIXELS]> = StaticCell::new();
 
@@ -79,49 +69,49 @@ struct LabelSpec {
 }
 
 const SPEC_TIME: LabelSpec = LabelSpec {
-    region: REGION_TIME,
+    region: to_rect(REGION_TIME),
     font: &FONT_LARGE,
-    anchor: Point::new(0, 44),
+    anchor: to_point(ANCHOR_TIME),
     alignment: HorizontalAlignment::Left,
     color: COLOR_WHITE,
 };
 
 const SPEC_DATE: LabelSpec = LabelSpec {
-    region: REGION_DATE,
+    region: to_rect(REGION_DATE),
     font: &FONT_SMALL,
-    anchor: Point::new(0, 20),
+    anchor: to_point(ANCHOR_DATE),
     alignment: HorizontalAlignment::Left,
     color: COLOR_CYAN,
 };
 
 const SPEC_TEMP_OUT: LabelSpec = LabelSpec {
-    region: REGION_TEMP_OUT,
+    region: to_rect(REGION_TEMP_OUT),
     font: &FONT_LARGE,
-    anchor: Point::new(REGION_TEMP_OUT.size.width as i32 - 1, 44),
+    anchor: to_point(ANCHOR_TEMP_OUT),
     alignment: HorizontalAlignment::Right,
     color: COLOR_GOLD,
 };
 
 const SPEC_TEMP_IN: LabelSpec = LabelSpec {
-    region: REGION_TEMP_IN,
+    region: to_rect(REGION_TEMP_IN),
     font: &FONT_INSIDE,
-    anchor: Point::new(REGION_TEMP_IN.size.width as i32 - 1, 28),
+    anchor: to_point(ANCHOR_TEMP_IN),
     alignment: HorizontalAlignment::Right,
     color: COLOR_ORANGE,
 };
 
 const SPEC_HUMIDITY: LabelSpec = LabelSpec {
-    region: REGION_HUMIDITY,
+    region: to_rect(REGION_HUMIDITY),
     font: &FONT_SMALL,
-    anchor: Point::new(0, 20),
+    anchor: to_point(ANCHOR_HUMIDITY),
     alignment: HorizontalAlignment::Left,
     color: COLOR_WHITE,
 };
 
 const SPEC_ILLUMINANCE: LabelSpec = LabelSpec {
-    region: REGION_ILLUMINANCE,
+    region: to_rect(REGION_ILLUMINANCE),
     font: &FONT_ILLUM,
-    anchor: Point::new(REGION_ILLUMINANCE.size.width as i32 - 1, 30),
+    anchor: to_point(ANCHOR_ILLUMINANCE),
     alignment: HorizontalAlignment::Right,
     color: COLOR_WHITE,
 };
@@ -304,12 +294,10 @@ impl WeatherUi {
     }
 
     fn draw_trend(&mut self, display: &mut St7789Display, trend: &TrendBuffer) {
-        let mut surface = RegionSurface::new(REGION_TREND.size, self.scratch);
+        let trend_rect = to_rect(REGION_TREND);
+        let mut surface = RegionSurface::new(trend_rect.size, self.scratch);
 
         if let Some(range) = trend.y_range() {
-            let plot_w = REGION_TREND.size.width as i32 - TREND_PAD * 2;
-            let plot_h = REGION_TREND.size.height as i32 - TREND_PAD * 2;
-            let span = range.span_tenths().max(1);
             let line_style = PrimitiveStyle::with_stroke(COLOR_GOLD, 2);
             let dot_style = PrimitiveStyle::with_fill(COLOR_GOLD);
 
@@ -321,9 +309,14 @@ impl WeatherUi {
                     continue;
                 };
 
-                let x = TREND_PAD + ((idx as i32) * (plot_w - 1)) / ((TREND_CAPACITY as i32) - 1);
-                let rel = (i32::from(val) - range.min_tenths).clamp(0, span);
-                let y = TREND_PAD + (plot_h - 1) - (rel * (plot_h - 1)) / span;
+                let (x, y) = project_point(
+                    idx,
+                    val,
+                    range,
+                    REGION_TREND.width,
+                    REGION_TREND.height,
+                    TREND_PAD,
+                );
                 let cur = Point::new(x, y);
 
                 if let Some(prev) = prev_point {
@@ -340,7 +333,7 @@ impl WeatherUi {
             }
         }
 
-        display.flush_rect(&REGION_TREND, surface.as_slice());
+        display.flush_rect(&trend_rect, surface.as_slice());
     }
 }
 

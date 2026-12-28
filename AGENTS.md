@@ -11,17 +11,28 @@
 
 ## Workspace Layout
 
-Two-crate Cargo workspace (`Cargo.toml`, default target `riscv32imac-unknown-none-elf` in `.cargo/config.toml`):
+Three-crate Cargo workspace (`Cargo.toml`, default target `riscv32imac-unknown-none-elf` in `.cargo/config.toml`):
 
 ```
-crates/weather-core/       # Pure no_std library (zero esp-hal deps, host-testable)
-└── src/
-    ├── clock.rs           # UTC YYYY-MM-DD / HH:MM[:SS] parsing, Howard Hinnant calendar math, counting, rollover, staleness
-    ├── sensors.rs         # TopicMap dispatch, strict finite f32 parsing, size guards, 5m staleness, display formatting
-    ├── trend.rs           # 120-sample shift ring buffer (tenths of °C), immediate first sample, gaps, Y-axis auto-scaling
-    ├── backlight.rs       # Level cycle, 13-bit PWM duty math, night-mode window & immediate auto apply
-    ├── mqtt.rs            # mqtt://host[:port] URI parser, {client_id}-{mac3_hex} formatter, credential normalization
-    └── text.rs            # FixedStr<N> zero-unsafe stack UTF-8 formatter
+crates/weather-core/       # Pure no_std library (zero runtime deps, host-testable)
+├── src/
+│   ├── backlight.rs       # Level cycle, 13-bit PWM duty math, night-mode window & immediate auto apply
+│   ├── button.rs          # Debounced button state machine (<1s short press, >=1s long press)
+│   ├── clock.rs           # UTC YYYY-MM-DD / HH:MM[:SS] parsing, Howard Hinnant calendar math, counting, rollover, staleness
+│   ├── layout.rs          # Canonical 320×172 display bounds, 7 non-overlapping dirty regions, baseline anchors
+│   ├── mqtt.rs            # mqtt://host[:port] URI parser, {client_id}-{mac3_hex} formatter, credential normalization
+│   ├── rgb.rs             # 192-step rainbow color wheel and animation cadence
+│   ├── sensors.rs         # TopicMap dispatch, strict finite f32 parsing, size guards, 5m staleness, display formatting
+│   ├── text.rs            # FixedStr<N> zero-unsafe stack UTF-8 formatter
+│   ├── trend.rs           # 120-sample shift ring buffer (tenths of °C), gaps, Y-axis auto-scaling, point projection
+│   └── wifi.rs            # WiFi STA reconnect backoff schedule (1s -> 2s -> 5s -> 10s)
+└── tests/
+    ├── spec_parity.rs     # Cross-module OpenSpec parity tests
+    └── ui_layout.rs       # Production u8g2-fonts glyph-bounds & zero-clipping tests
+
+crates/weather-config/     # Build-time TOML config parser, validator, and Rust codegen (used by build.rs)
+├── src/lib.rs             # Reuses weather-core URI validation, length bounds, timezone & night-window rules
+└── tests/config_validation.rs
 
 src/                       # ESP32-C6 firmware binary
 ├── main.rs                # Boot sequence (heap -> RGB off -> LCD+LEDC off -> first frame -> 5% BL -> tasks -> WiFi/MQTT)
@@ -30,12 +41,12 @@ src/                       # ESP32-C6 firmware binary
 ├── display/
 │   ├── st7789.rs          # SPI2 40 MHz DMA, SD_CS GPIO 4 high, Waveshare vendor cmds, BGR + inverted + landscape offset (0,34)
 │   ├── backlight.rs       # 13-bit 5 kHz LEDC PWM on GPIO 22 using exact set_duty_hw()
-│   ├── ui.rs              # 16 KB offscreen RGB565 scratch buffer, 7 non-overlapping dirty-tracked regions, u8g2 logisoso *_tf fonts
+│   ├── ui.rs              # 16 KB offscreen RGB565 scratch buffer, 7 dirty regions from weather_core::layout, u8g2 logisoso *_tf fonts
 │   └── task.rs            # render_initial_frame() + ui_task exclusively owning display, LEDC, BacklightController, TrendBuffer
-├── input/button.rs        # GPIO 9 pull-up, async edge + 50 ms settle debounce, <1s backlight cycle / >=1s RGB toggle
-├── led/rgb.rs             # GPIO 8 WS2812B RMT 10 MHz async, off at boot, 192-step 20 ms rainbow, 0% CPU sleep when off
+├── input/button.rs        # GPIO 9 pull-up, async edge + 50 ms settle debounce delegating to weather_core::button::ButtonTracker
+├── led/rgb.rs             # GPIO 8 WS2812B RMT 10 MHz async, off at boot, weather_core::rgb rainbow, 0% CPU sleep when off
 └── net/
-    ├── wifi.rs            # esp-radio STA (1s->2s->5s->10s infinite backoff), STA MAC extraction, embassy-net runner
+    ├── wifi.rs            # esp-radio STA (weather_core::wifi backoff), STA MAC extraction, embassy-net runner
     └── mqtt.rs            # mountain-mqtt client (IPv4/DNS, MAC client ID, optional auth, 30s keepalive, QoS 0 sub, 5s reconnect)
 ```
 
@@ -51,12 +62,12 @@ src/                       # ESP32-C6 firmware binary
 Never run interactive `espflash monitor` or `cargo run` from an agent; use `flash.sh --monitor N` for timed log capture.
 
 ```bash
-# Host unit & integration tests (pure domain logic)
-cargo test -p weather-core --target aarch64-apple-darwin
+# Host unit & integration tests (all host-testable workspace crates)
+cargo test --workspace --exclude esp-weather-display --target aarch64-apple-darwin
 
 # Lint & formatting checks
 cargo clippy -- -D warnings
-cargo clippy -p weather-core --target aarch64-apple-darwin --all-targets -- -D warnings
+cargo clippy --workspace --exclude esp-weather-display --target aarch64-apple-darwin --all-targets -- -D warnings
 cargo fmt --check
 
 # Native release firmware build (target set in .cargo/config.toml)
@@ -120,9 +131,9 @@ espflash flash --chip esp32c6 --port /dev/cu.usbmodemXXXX --baud 460800 --flash-
 
 ## Common Modifications
 
-- **Add an MQTT topic**: Add key to `config/app_config.toml` + `config/app_config.toml.example` + `build.rs` -> extend `TopicMap`, `SensorField`, `SensorState`, and `SensorSnapshot` in `crates/weather-core/src/sensors.rs` -> add subscription & log branch in `src/net/mqtt.rs` -> render in `src/display/ui.rs`.
+- **Add an MQTT topic**: Add key to `config/app_config.toml` + `config/app_config.toml.example` + `crates/weather-config/src/lib.rs` -> extend `TopicMap`, `SensorField`, `SensorState`, and `SensorSnapshot` in `crates/weather-core/src/sensors.rs` -> add subscription & log branch in `src/net/mqtt.rs` -> render in `src/display/ui.rs`.
 - **Change brightness levels**: Update `LEVELS`, `BOOT_LEVEL_INDEX`, and `AUTO_LEVEL_INDEX` in `crates/weather-core/src/backlight.rs` and update unit tests.
-- **Adjust display colors/layout**: Edit `COLOR_*`, `REGION_*`, and `SPEC_*` in `src/display/ui.rs` (ensure regions stay non-overlapping and `<= SCRATCH_PIXELS`).
+- **Adjust display colors/layout**: Edit `REGION_*` and `ANCHOR_*` in `crates/weather-core/src/layout.rs` and `COLOR_*` / `SPEC_*` in `src/display/ui.rs`, then run host layout & glyph-bounds tests (`ui_layout`).
 - **Change button behavior**: Edit `src/input/button.rs` (and `UiCommand` in `src/state.rs` / `src/display/task.rs` if adding UI actions), then update `README.md`.
 
 ## Debugging Tips

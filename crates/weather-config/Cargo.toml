@@ -1,0 +1,10 @@
+[package]
+name = "weather-config"
+version = "0.1.0"
+edition = "2024"
+description = "Compile-time configuration parser, validator, and Rust codegen for the ESP32-C6 weather station"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+weather-core = { path = "../weather-core" }

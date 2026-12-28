@@ -519,10 +519,55 @@ mod tests {
         assert_eq!(format_temperature(Some(-0.0)), "0.0°C");
         assert_eq!(format_temperature(Some(-0.04)), "0.0°C");
         assert_eq!(format_temperature(Some(-0.05)), "-0.1°C");
+        assert_eq!(format_temperature(Some(-40.0)), "-40.0°C");
+        assert_eq!(format_temperature(Some(-25.5)), "-25.5°C");
         assert_eq!(format_humidity(Some(-0.0)), "Hum: 0%");
         assert_eq!(format_humidity(Some(-0.4)), "Hum: 0%");
+        assert_eq!(format_humidity(Some(-5.0)), "Hum: -5%");
         assert_eq!(format_illuminance(Some(-0.0)), "0 lx");
         assert_eq!(format_illuminance(Some(-0.4)), "0 lx");
+        assert_eq!(format_illuminance(Some(-12.0)), "-12 lx");
         assert_eq!(format_illuminance(Some(f32::MAX)), "-- lx");
+    }
+
+    #[test]
+    fn malformed_date_and_time_do_not_overwrite_prior_valid_readings() {
+        let mut state = SensorState::new();
+        assert_eq!(
+            state.ingest(&TOPICS, TOPICS.system_date, " 2026-09-25 \r\n", 1_000),
+            Ok(IngestOutcome::Updated(SensorField::SystemDate))
+        );
+        assert_eq!(
+            state.ingest(&TOPICS, TOPICS.system_time, " 22:30:15 \n", 1_000),
+            Ok(IngestOutcome::Updated(SensorField::SystemTime))
+        );
+
+        for bad_date in ["2026-02-29", "not-a-date", "2026-13-01", "   "] {
+            assert_eq!(
+                state.ingest(&TOPICS, TOPICS.system_date, bad_date, 2_000),
+                Err(IngestError::InvalidDate),
+                "expected InvalidDate for {bad_date:?}"
+            );
+        }
+        for bad_time in ["24:00", "12:60", "bad", "   "] {
+            assert_eq!(
+                state.ingest(&TOPICS, TOPICS.system_time, bad_time, 2_000),
+                Err(IngestError::InvalidTime),
+                "expected InvalidTime for {bad_time:?}"
+            );
+        }
+
+        let snap = state.snapshot(2_000);
+        assert_eq!(
+            snap.system_date,
+            Some(Stamped::new(
+                CivilDate::try_new(2026, 9, 25).unwrap(),
+                1_000
+            ))
+        );
+        assert_eq!(
+            snap.system_time,
+            Some(Stamped::new(TimeOfDay::try_new(22, 30, 15).unwrap(), 1_000))
+        );
     }
 }

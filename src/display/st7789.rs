@@ -20,11 +20,7 @@ use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
 use mipidsi::{Builder, Display};
 use static_cell::StaticCell;
 
-/// Landscape display width in pixels.
-pub const DISPLAY_WIDTH: u16 = 320;
-
-/// Landscape display height in pixels.
-pub const DISPLAY_HEIGHT: u16 = 172;
+pub use weather_core::layout::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
 /// Native ST7789 panel width inside the 240-column GRAM.
 const NATIVE_WIDTH: u16 = 172;

@@ -997,11 +997,10 @@ dependencies = [
  "log",
  "mipidsi",
  "mountain-mqtt",
- "serde",
  "smart-leds",
  "static_cell",
- "toml",
  "u8g2-fonts",
+ "weather-config",
  "weather-core",
 ]
 
@@ -2159,8 +2158,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
 
 [[package]]
+name = "weather-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+ "weather-core",
+]
+
+[[package]]
 name = "weather-core"
 version = "0.1.0"
+dependencies = [
+ "embedded-graphics",
+ "u8g2-fonts",
+]
 
 [[package]]
 name = "winapi-util"

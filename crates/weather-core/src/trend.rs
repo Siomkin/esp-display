@@ -199,6 +199,33 @@ impl Default for TrendBuffer {
     }
 }
 
+/// Projects a trend sample at logical `idx` (`0..TREND_CAPACITY`) and temperature `val`
+/// (in tenths of °C) into pixel coordinates `(x, y)` inside a `width × height` surface
+/// inset by `pad` pixels on all four sides.
+///
+/// Indices beyond `TREND_CAPACITY - 1` are clamped, values outside `range` are clamped
+/// to `[range.min_tenths, range.max_tenths]`, and higher temperatures map to smaller `y`
+/// (top of the chart).
+#[must_use]
+pub fn project_point(
+    idx: usize,
+    val: i16,
+    range: YRange,
+    width: u32,
+    height: u32,
+    pad: i32,
+) -> (i32, i32) {
+    let clamped_idx = i64::try_from(idx.min(TREND_CAPACITY - 1)).unwrap_or(0);
+    let plot_w = (i64::from(width) - i64::from(pad) * 2).max(1);
+    let plot_h = (i64::from(height) - i64::from(pad) * 2).max(1);
+    let span = i64::from(range.span_tenths().max(1));
+
+    let x = i64::from(pad) + (clamped_idx * (plot_w - 1)) / (TREND_CAPACITY as i64 - 1);
+    let rel = (i64::from(val) - i64::from(range.min_tenths)).clamp(0, span);
+    let y = i64::from(pad) + (plot_h - 1) - (rel * (plot_h - 1)) / span;
+    (x as i32, y as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +349,66 @@ mod tests {
                 max_tenths: 210
             })
         );
+    }
+
+    #[test]
+    fn project_point_handles_edges_y_inversion_clamping_and_dot_bounds() {
+        use crate::layout::{REGION_TREND, TREND_PAD};
+
+        let w = REGION_TREND.width;
+        let h = REGION_TREND.height;
+        let range = YRange {
+            min_tenths: 100,
+            max_tenths: 200,
+        };
+
+        // Edge indices and Y-inversion (higher temperature -> smaller y at top)
+        assert_eq!(project_point(0, 200, range, w, h, TREND_PAD), (2, 2));
+        assert_eq!(project_point(0, 100, range, w, h, TREND_PAD), (2, 43));
+        assert_eq!(
+            project_point(TREND_CAPACITY - 1, 200, range, w, h, TREND_PAD),
+            (172, 2)
+        );
+        assert_eq!(
+            project_point(TREND_CAPACITY - 1, 100, range, w, h, TREND_PAD),
+            (172, 43)
+        );
+
+        // Midpoint value lands near vertical center
+        let (_, mid_y) = project_point(60, 150, range, w, h, TREND_PAD);
+        assert!((21..=24).contains(&mid_y), "unexpected mid_y={mid_y}");
+
+        // Out-of-range values and indices clamp cleanly to the padded plot bounds
+        assert_eq!(
+            project_point(0, 500, range, w, h, TREND_PAD),
+            project_point(0, 200, range, w, h, TREND_PAD)
+        );
+        assert_eq!(
+            project_point(0, -500, range, w, h, TREND_PAD),
+            project_point(0, 100, range, w, h, TREND_PAD)
+        );
+        assert_eq!(
+            project_point(TREND_CAPACITY + 50, 150, range, w, h, TREND_PAD),
+            project_point(TREND_CAPACITY - 1, 150, range, w, h, TREND_PAD)
+        );
+
+        // Every 4x4 sample dot [x-2..x+2, y-2..y+2] stays strictly inside 175x46
+        let mut prev_x = -1;
+        for idx in 0..TREND_CAPACITY {
+            for val in [i16::MIN, 90, 100, 150, 200, 250, i16::MAX] {
+                let (x, y) = project_point(idx, val, range, w, h, TREND_PAD);
+                assert!(
+                    x - 2 >= 0 && x + 2 <= w as i32,
+                    "dot X out of bounds for idx={idx}, val={val}: x={x}"
+                );
+                assert!(
+                    y - 2 >= 0 && y + 2 <= h as i32,
+                    "dot Y out of bounds for idx={idx}, val={val}: y={y}"
+                );
+            }
+            let (x, _) = project_point(idx, 150, range, w, h, TREND_PAD);
+            assert!(x >= prev_x, "x must be monotonically non-decreasing");
+            prev_x = x;
+        }
     }
 }

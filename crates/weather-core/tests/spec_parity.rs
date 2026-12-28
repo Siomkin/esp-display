@@ -5,10 +5,12 @@ use weather_core::backlight::{
     AUTO_LEVEL_INDEX, BOOT_LEVEL_INDEX, BacklightController, InvalidHourError, LEVELS, NightWindow,
     percent_to_duty,
 };
+use weather_core::button::{ButtonAction, ButtonState, ButtonTracker};
 use weather_core::clock::{
     CLOCK_STALE_MS, CivilDate, ClockTracker, DATE_PLACEHOLDER, DATE_STALE_MS, ParseDateError,
     ParseTimeError, Stamped, TIME_PLACEHOLDER, TimeOfDay,
 };
+use weather_core::layout::{Anchor, RegionRect};
 use weather_core::mqtt::{
     BrokerUri, ClientIdError, DEFAULT_MQTT_PORT, UriError, format_client_id, normalize_credential,
     parse_broker_uri,
@@ -35,6 +37,11 @@ const _: () = {
     assert_send_sync_static::<BacklightController>();
     assert_send_sync_static::<NightWindow>();
     assert_send_sync_static::<InvalidHourError>();
+    assert_send_sync_static::<ButtonTracker>();
+    assert_send_sync_static::<ButtonState>();
+    assert_send_sync_static::<ButtonAction>();
+    assert_send_sync_static::<RegionRect>();
+    assert_send_sync_static::<Anchor>();
     assert_send_sync_static::<ClockTracker>();
     assert_send_sync_static::<CivilDate>();
     assert_send_sync_static::<TimeOfDay>();

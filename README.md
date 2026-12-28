@@ -69,12 +69,12 @@ Edit `config/app_config.toml` with your WiFi credentials, MQTT broker URI (`mqtt
 ### 2. Run Host Tests & Build
 
 ```bash
-# Run pure domain-logic tests on the host (macOS Apple Silicon; adjust --target on x86_64/Linux)
-cargo test -p weather-core --target aarch64-apple-darwin
+# Run host unit & integration tests (macOS Apple Silicon; adjust --target on x86_64/Linux)
+cargo test --workspace --exclude esp-weather-display --target aarch64-apple-darwin
 
-# Lint the firmware and core crate
+# Lint the firmware and host-testable workspace crates
 cargo clippy -- -D warnings
-cargo clippy -p weather-core --target aarch64-apple-darwin --all-targets -- -D warnings
+cargo clippy --workspace --exclude esp-weather-display --target aarch64-apple-darwin --all-targets -- -D warnings
 
 # Build the release firmware for ESP32-C6
 cargo build --release
@@ -175,20 +175,29 @@ When set to **100% (auto)**:
 ## Project Structure
 
 ```
-Cargo.toml                  # Two-crate Cargo workspace
+Cargo.toml                  # Three-crate Cargo workspace
 .cargo/config.toml          # RISC-V target, linkall.x, espflash runner
-build.rs                    # Compile-time config/app_config.toml parser & validator
+build.rs                    # Thin wrapper invoking weather-config on config/app_config.toml
 config/
 └── app_config.toml.example # Per-device configuration template
 crates/weather-core/        # Pure no_std host-testable domain logic
 ├── src/
 │   ├── backlight.rs        # Level cycle, 13-bit PWM duty math, night-mode logic
+│   ├── button.rs           # Debounced short/long press duration state machine
 │   ├── clock.rs            # UTC parsing, Gregorian calendar math, counting, rollover
+│   ├── layout.rs           # Canonical 320×172 display bounds, 7 dirty regions, text anchors
 │   ├── mqtt.rs             # URI parser & MAC-suffixed client ID formatter
+│   ├── rgb.rs              # 192-step rainbow color wheel & animation cadence
 │   ├── sensors.rs          # Topic dispatch, strict float validation, staleness, formatting
 │   ├── text.rs             # Stack-allocated UTF-8 string helper
-│   └── trend.rs            # 120-sample shift ring buffer & auto-scaled Y range
-└── tests/spec_parity.rs    # Cross-module OpenSpec parity tests
+│   ├── trend.rs            # 120-sample shift ring buffer, auto-scaled Y range, point projection
+│   └── wifi.rs             # WiFi station reconnect backoff schedule
+└── tests/
+    ├── spec_parity.rs      # Cross-module OpenSpec parity tests
+    └── ui_layout.rs        # Production u8g2-fonts glyph-bounds & zero-clipping tests
+crates/weather-config/      # Compile-time TOML parser, validator, and Rust codegen
+├── src/lib.rs              # Reuses weather-core URI & length/range validation
+└── tests/config_validation.rs
 src/                        # ESP32-C6 firmware
 ├── main.rs                 # Boot sequence & Embassy task spawning
 ├── config.rs               # Generated compile-time config constants

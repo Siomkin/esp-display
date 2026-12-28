@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/weather-core"]
+members = [".", "crates/weather-core", "crates/weather-config"]
 resolver = "3"
 
 [package]
@@ -41,8 +41,7 @@ log = "0.4"
 static_cell = "2"
 
 [build-dependencies]
-serde = { version = "1", features = ["derive"] }
-toml = "1"
+weather-config = { path = "crates/weather-config" }
 
 [profile.dev]
 opt-level = "s"

@@ -10,6 +10,7 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use static_cell::StaticCell;
+use weather_core::wifi::reconnect_delay_ms;
 
 use crate::config;
 
@@ -159,18 +160,8 @@ pub async fn wifi_task(mut controller: WifiController<'static>, stack: Stack<'st
         }
 
         retry_count = retry_count.saturating_add(1);
-        let delay = reconnect_delay(retry_count);
+        let delay = Duration::from_millis(reconnect_delay_ms(retry_count));
         log::info!("WiFi: retry {} in {} ms", retry_count, delay.as_millis());
         Timer::after(delay).await;
-    }
-}
-
-/// Backoff schedule matching `wifi_connect.c`: 1s, 2s, 5s, then 10s indefinitely.
-const fn reconnect_delay(retry_num: u32) -> Duration {
-    match retry_num {
-        0 | 1 => Duration::from_secs(1),
-        2 => Duration::from_secs(2),
-        3 => Duration::from_secs(5),
-        _ => Duration::from_secs(10),
     }
 }

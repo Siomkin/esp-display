@@ -731,4 +731,20 @@ mod tests {
         assert!("12:3a".parse::<TimeOfDay>().is_err());
         assert!("".parse::<TimeOfDay>().is_err());
     }
+
+    #[test]
+    fn trims_leading_and_trailing_ascii_whitespace_on_date_and_time() {
+        assert_eq!(
+            "  2026-01-15 \r\n".parse::<CivilDate>(),
+            Ok(CivilDate::try_new(2026, 1, 15).unwrap())
+        );
+        assert_eq!(
+            "\t08:05 \n".parse::<TimeOfDay>(),
+            Ok(TimeOfDay::try_new(8, 5, 0).unwrap())
+        );
+        assert_eq!(
+            " 23:59:59\r\n".parse::<TimeOfDay>(),
+            Ok(TimeOfDay::try_new(23, 59, 59).unwrap())
+        );
+    }
 }

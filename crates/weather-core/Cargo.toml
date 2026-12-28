@@ -5,3 +5,7 @@ edition = "2024"
 description = "Pure no_std domain logic for the ESP32-C6 weather station"
 
 [dependencies]
+
+[dev-dependencies]
+embedded-graphics = "0.8"
+u8g2-fonts = "0.9"

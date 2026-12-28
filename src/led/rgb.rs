@@ -8,17 +8,12 @@ use esp_hal::rmt::Rmt;
 use esp_hal::time::Rate;
 use esp_hal_smartled::{RmtSmartLeds, WS2812B_TIMING, buffer_size, color_order};
 use smart_leds::{RGB8, SmartLedsWriteAsync};
+use weather_core::rgb::{FRAME_INTERVAL_MS, next_step, rainbow_color};
 
 use crate::state::RgbToggleSignal;
 
 /// RMT base frequency in MHz (10 MHz = 100 ns tick, matching `RGB.c`).
 const RMT_FREQ_MHZ: u32 = 10;
-
-/// Number of steps in one full R→G→B→R rainbow cycle (64 per segment).
-const RAINBOW_STEPS: u8 = 192;
-
-/// Frame interval in milliseconds while the rainbow animation is active.
-const FRAME_INTERVAL_MS: u64 = 20;
 
 const LED_OFF: RGB8 = RGB8::new(0, 0, 0);
 
@@ -57,18 +52,6 @@ impl RgbLed {
     }
 }
 
-/// Computes the RGB color for rainbow step `0..192` (R→G→B→R, matching `RGB.c`).
-const fn rainbow_color(step: u8) -> RGB8 {
-    let k = step % 64;
-    let a = (64 - k) * 3;
-    let b = (k + 1) * 3;
-    match step / 64 {
-        0 => RGB8::new(a, b, 0),
-        1 => RGB8::new(0, a, b),
-        _ => RGB8::new(b, 0, a),
-    }
-}
-
 /// Embassy task driving the WS2812 RGB LED on GPIO 8.
 ///
 /// Sleeps at 0% CPU on `toggle_signal` while disabled. When enabled, runs the 192-step
@@ -87,8 +70,9 @@ pub async fn rgb_task(mut led: RgbLed, toggle_signal: &'static RgbToggleSignal) 
             continue;
         }
 
-        led.write_color(rainbow_color(step)).await;
-        step = (step + 1) % RAINBOW_STEPS;
+        let (r, g, b) = rainbow_color(step);
+        led.write_color(RGB8::new(r, g, b)).await;
+        step = next_step(step);
 
         if let Either::Second(()) =
             select(Timer::after_millis(FRAME_INTERVAL_MS), toggle_signal.wait()).await
