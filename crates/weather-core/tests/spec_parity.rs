@@ -10,17 +10,22 @@ use weather_core::clock::{
     CLOCK_STALE_MS, CivilDate, ClockTracker, DATE_PLACEHOLDER, DATE_STALE_MS, ParseDateError,
     ParseTimeError, Stamped, TIME_PLACEHOLDER, TimeOfDay,
 };
+use weather_core::dashboard::{
+    BacklightChange, Dashboard, DashboardTick, DisplayBootState, RestoreOutcome,
+};
 use weather_core::layout::{Anchor, RegionRect};
 use weather_core::mqtt::{
     BrokerUri, ClientIdError, DEFAULT_MQTT_PORT, UriError, format_client_id, normalize_credential,
     parse_broker_uri,
 };
+use weather_core::mqtt_session::{Deadline, KeepAlive, SessionAction};
 use weather_core::sensors::{
-    HUMIDITY_PLACEHOLDER, ILLUMINANCE_PLACEHOLDER, IngestError, IngestOutcome, SENSOR_STALE_MS,
-    SensorField, SensorState, TEMP_PLACEHOLDER, TopicMap, format_humidity, format_illuminance,
-    format_temperature,
+    HUMIDITY_PLACEHOLDER, ILLUMINANCE_PLACEHOLDER, IngestError, IngestOutcome, IngestedValue,
+    SENSOR_STALE_MS, SensorField, SensorState, TEMP_PLACEHOLDER, TopicMap, UpdatedFields,
+    format_humidity, format_illuminance, format_temperature,
 };
 use weather_core::trend::{MIN_SPAN_TENTHS, TREND_CAPACITY, TREND_PERIOD_MS, TrendBuffer, YRange};
+use weather_core::trend_store::{SavedTrend, TrendRingStore};
 
 const TOPICS: TopicMap<'static> = TopicMap {
     temp_outside: "/devices/outside-sensor/controls/temperature",
@@ -43,14 +48,26 @@ const _: () = {
     assert_send_sync_static::<RegionRect>();
     assert_send_sync_static::<Anchor>();
     assert_send_sync_static::<ClockTracker>();
+    assert_send_sync_static::<Dashboard>();
+    assert_send_sync_static::<DashboardTick>();
+    assert_send_sync_static::<DisplayBootState>();
+    assert_send_sync_static::<RestoreOutcome>();
+    assert_send_sync_static::<BacklightChange>();
     assert_send_sync_static::<CivilDate>();
     assert_send_sync_static::<TimeOfDay>();
     assert_send_sync_static::<ParseDateError>();
     assert_send_sync_static::<ParseTimeError>();
     assert_send_sync_static::<SensorState>();
     assert_send_sync_static::<IngestError>();
+    assert_send_sync_static::<UpdatedFields>();
+    assert_send_sync_static::<IngestedValue>();
+    assert_send_sync_static::<KeepAlive>();
+    assert_send_sync_static::<SessionAction>();
+    assert_send_sync_static::<Deadline>();
     assert_send_sync_static::<TrendBuffer>();
     assert_send_sync_static::<YRange>();
+    assert_send_sync_static::<SavedTrend>();
+    assert_send_sync_static::<TrendRingStore>();
     assert_send_sync_static::<UriError>();
     assert_send_sync_static::<ClientIdError>();
     assert_send_sync_static::<FixedStr<48>>();
@@ -87,7 +104,9 @@ fn end_to_end_boot_to_live_mqtt_to_stale_and_recovery() {
     // 2. Time arrives before date (22:30 UTC + 3h = 01:30 local, inside night window 22..8)
     assert_eq!(
         sensors.ingest(&TOPICS, TOPICS.system_time, "22:30:45", 10_000),
-        Ok(IngestOutcome::Updated(SensorField::SystemTime))
+        Ok(IngestOutcome::Updated(UpdatedFields::single(
+            SensorField::SystemTime
+        )))
     );
     let snap1 = sensors.snapshot(10_000);
     let clk1 = clock.update(snap1.system_time, snap1.system_date, 10_000, 3);
@@ -99,7 +118,9 @@ fn end_to_end_boot_to_live_mqtt_to_stale_and_recovery() {
     // 3. Date arrives (2026-09-25 UTC + 22:30:45 + 15s elapsed = 22:31:00 UTC -> SAT, 26 SEP 01:31)
     assert_eq!(
         sensors.ingest(&TOPICS, TOPICS.system_date, "2026-09-25", 25_000),
-        Ok(IngestOutcome::Updated(SensorField::SystemDate))
+        Ok(IngestOutcome::Updated(UpdatedFields::single(
+            SensorField::SystemDate
+        )))
     );
     let snap2 = sensors.snapshot(25_000);
     let clk2 = clock.update(snap2.system_time, snap2.system_date, 25_000, 3);
@@ -141,13 +162,15 @@ fn end_to_end_boot_to_live_mqtt_to_stale_and_recovery() {
         })
     );
 
-    // 6. Outside sensor drops for 5+ minutes -> stale placeholder + trend gap
+    // 6. Outside sensor drops for 5+ minutes -> stale placeholder + 5 elapsed trend gaps
     let t_stale = 25_000 + SENSOR_STALE_MS;
     let snap4 = sensors.snapshot(t_stale);
     assert_eq!(format_temperature(snap4.temp_outside), TEMP_PLACEHOLDER);
     assert!(trend.poll(snap4.temp_outside, t_stale));
-    assert_eq!(trend.get(TREND_CAPACITY - 1), Some(None));
-    assert_eq!(trend.get(TREND_CAPACITY - 2), Some(Some(-155)));
+    for idx in (TREND_CAPACITY - 5)..TREND_CAPACITY {
+        assert_eq!(trend.get(idx), Some(None));
+    }
+    assert_eq!(trend.get(TREND_CAPACITY - 6), Some(Some(-155)));
 
     // 7. Clock outage > 60 min -> --:-- while date and night-mode hour are preserved
     let t_clock_stale = 10_000 + CLOCK_STALE_MS + 60_000;

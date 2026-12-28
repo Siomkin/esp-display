@@ -1,11 +1,13 @@
 //! Waveshare ESP32-C6-LCD-1.47 ST7789 display driver over SPI2 DMA.
 
 use core::convert::Infallible;
+use core::error::Error;
+use core::fmt;
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
-use embedded_hal_bus::spi::ExclusiveDevice;
+use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice};
 use esp_hal::Blocking;
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Level, Output, OutputConfig};
@@ -14,7 +16,7 @@ use esp_hal::spi::Mode;
 use esp_hal::spi::master::{Config as SpiConfig, Spi, SpiDma};
 use esp_hal::time::Rate;
 use esp_hal::{dma_rx_buffer, dma_tx_buffer};
-use mipidsi::interface::{Interface, SpiInterface};
+use mipidsi::interface::{Interface, SpiError, SpiInterface};
 use mipidsi::models::ST7789;
 use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
 use mipidsi::{Builder, Display};
@@ -93,6 +95,36 @@ pub struct DisplayPins {
 type InnerSpiDevice = ExclusiveDevice<SpiDma<'static, Blocking>, Output<'static>, Delay>;
 type InnerDisplay =
     Display<SpiInterface<'static, InnerSpiDevice, Output<'static>>, ST7789, Output<'static>>;
+type RawDisplayError = SpiError<DeviceError<esp_hal::spi::Error, Infallible>, Infallible>;
+
+/// Error returned when an ST7789 SPI display transfer fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayError {
+    /// Underlying SPI2 DMA bus error during command or pixel transfer.
+    Spi(esp_hal::spi::Error),
+    /// Chip-select or data/command control-pin signaling error.
+    ControlPin,
+}
+
+impl fmt::Display for DisplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spi(err) => write!(f, "ST7789 SPI transfer failed: {err:?}"),
+            Self::ControlPin => f.write_str("ST7789 control pin signaling failed"),
+        }
+    }
+}
+
+impl Error for DisplayError {}
+
+impl From<RawDisplayError> for DisplayError {
+    fn from(err: RawDisplayError) -> Self {
+        match err {
+            SpiError::Spi(DeviceError::Spi(spi_err)) => Self::Spi(spi_err),
+            SpiError::Spi(DeviceError::Cs(_)) | SpiError::Dc(_) => Self::ControlPin,
+        }
+    }
+}
 
 /// Initialized 320×172 landscape ST7789 display owning the SPI2 DMA bus and SD CS guard pin.
 pub struct St7789Display {
@@ -182,17 +214,23 @@ impl St7789Display {
     }
 
     /// Fills the entire 320×172 screen with a solid color.
-    pub fn clear_screen(&mut self, color: Rgb565) {
-        if let Err(err) = self.display.clear(color) {
-            log::warn!("ST7789 clear failed: {:?}", err);
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DisplayError`] if the SPI2 DMA transfer to the ST7789 fails.
+    pub fn clear_screen(&mut self, color: Rgb565) -> Result<(), DisplayError> {
+        self.display.clear(color).map_err(DisplayError::from)
     }
 
     /// Flushes a contiguous row-major RGB565 slice into the given screen rectangle.
-    pub fn flush_rect(&mut self, area: &Rectangle, pixels: &[Rgb565]) {
-        if let Err(err) = self.display.fill_contiguous(area, pixels.iter().copied()) {
-            log::warn!("ST7789 flush_rect failed: {:?}", err);
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DisplayError`] if the SPI2 DMA transfer to the ST7789 fails.
+    pub fn flush_rect(&mut self, area: &Rectangle, pixels: &[Rgb565]) -> Result<(), DisplayError> {
+        self.display
+            .fill_contiguous(area, pixels.iter().copied())
+            .map_err(DisplayError::from)
     }
 }
 
@@ -204,37 +242,31 @@ impl OriginDimensions for St7789Display {
 
 impl DrawTarget for St7789Display {
     type Color = Rgb565;
-    type Error = Infallible;
+    type Error = DisplayError;
 
     fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
     where
         I: IntoIterator<Item = Pixel<Self::Color>>,
     {
-        if let Err(err) = self.display.draw_iter(pixels) {
-            log::warn!("ST7789 draw_iter failed: {:?}", err);
-        }
-        Ok(())
+        self.display.draw_iter(pixels).map_err(DisplayError::from)
     }
 
     fn fill_contiguous<I>(&mut self, area: &Rectangle, colors: I) -> Result<(), Self::Error>
     where
         I: IntoIterator<Item = Self::Color>,
     {
-        if let Err(err) = self.display.fill_contiguous(area, colors) {
-            log::warn!("ST7789 fill_contiguous failed: {:?}", err);
-        }
-        Ok(())
+        self.display
+            .fill_contiguous(area, colors)
+            .map_err(DisplayError::from)
     }
 
     fn fill_solid(&mut self, area: &Rectangle, color: Self::Color) -> Result<(), Self::Error> {
-        if let Err(err) = self.display.fill_solid(area, color) {
-            log::warn!("ST7789 fill_solid failed: {:?}", err);
-        }
-        Ok(())
+        self.display
+            .fill_solid(area, color)
+            .map_err(DisplayError::from)
     }
 
     fn clear(&mut self, color: Self::Color) -> Result<(), Self::Error> {
-        self.clear_screen(color);
-        Ok(())
+        self.clear_screen(color)
     }
 }

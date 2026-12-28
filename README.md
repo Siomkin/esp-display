@@ -1,17 +1,22 @@
 # ESP32-C6 Weather Station Display
 
-A pure Rust (`no_std`) weather station firmware for the Waveshare ESP32-C6-LCD-1.47 board, using `esp-hal`, Embassy async tasks, `mipidsi` + `embedded-graphics`, WiFi, and MQTT to display real-time sensor readings and a 2-hour temperature trend.
+A pure Rust (`no_std`, Rust 2024 edition) weather station firmware for the Waveshare ESP32-C6-LCD-1.47 board, using `esp-hal`, Embassy async tasks, `mipidsi` + `embedded-graphics`, WiFi, and MQTT to display real-time sensor readings and a 2-hour temperature trend.
+
+<p align="center">
+  <img src="docs/images/ui-live.png" alt="ESP32-C6 Weather Station Display — Live View (320×172)" width="480">
+</p>
 
 ## Features
 
-- **Pure Rust `no_std` Firmware**: Native builds with Cargo and `espflash` (no ESP-IDF or Docker required), with host-runnable unit tests for all clock, sensor, trend, backlight, and MQTT parsing logic.
+- **Pure Rust `no_std` Firmware (Edition 2024)**: Native builds with Cargo and `espflash` (no ESP-IDF or Docker required), with host-runnable unit, layout, and framebuffer tests for all clock, sensor, trend, backlight, config, and MQTT logic.
 - **WiFi Connectivity**: 2.4 GHz WiFi STA via `esp-radio` + `embassy-net` DHCPv4/DNS with infinite exponential-backoff auto-reconnect (`1s → 2s → 5s → 10s`).
 - **MQTT Integration**: Subscribes to temperature, humidity, illuminance, and UTC date/time topics with per-board MAC-suffixed client ID, optional broker auth, and auto-reconnect.
 - **Flicker-Free Display UI**: Dirty-region offscreen RGB565 renderer showing:
   - Current local time (`HH:MM`) and uppercase date (`DAY, DD MON`) derived from UTC MQTT topics with configurable timezone offset
   - Outside and inside temperature (`°C`)
-  - 2-hour outside-temperature trend chart (1 sample/minute, preserving gaps when readings go stale)
+  - Full-width 2-hour outside-temperature trend chart (`300×44`, 1 sample/minute, preserving gaps when readings go stale, with subtle dashed midline while empty)
   - Relative humidity (`%`) and illuminance (`lx`)
+- **Flash-Persisted Trend History**: Wear-leveled 256 KB NOR-flash `trend` partition (`0x007C_0000..0x0080_0000`, 1024 CRC-32 records across 64 sectors, reserved in `partitions.csv`) survives reboots and power cycles, automatically aligning elapsed offline gaps via UTC timestamps.
 - **Button Controls**:
   - Short press (`< 1 s`): Cycle backlight brightness (`5% → 10% → 25% → 100% auto → 0% → 1% → 5%`)
   - Long press (`≥ 1 s`): Toggle onboard WS2812 RGB rainbow LED on/off
@@ -45,10 +50,9 @@ A pure Rust (`no_std`) weather station firmware for the Waveshare ESP32-C6-LCD-1
 
 ### Prerequisites
 
-- Rust stable toolchain (`rustup`, MSRV 1.95+)
-- RISC-V target and `espflash`:
+- Rust stable toolchain (`rustup`, Rust 2024 edition, MSRV 1.95+; `rust-toolchain.toml` installs the `riscv32imac-unknown-none-elf` target automatically)
+- `espflash`:
   ```bash
-  rustup target add riscv32imac-unknown-none-elf
   cargo install espflash --locked
   ```
 - USB cable connected to the board's native USB Serial/JTAG port
@@ -98,6 +102,7 @@ Specify a port explicitly if multiple boards are connected:
 ```bash
 cargo build --release
 espflash flash --chip esp32c6 --port /dev/cu.usbmodem21201 --baud 460800 --flash-size 8mb \
+  --partition-table partitions.csv \
   target/riscv32imac-unknown-none-elf/release/esp-weather-display --monitor
 ```
 
@@ -149,63 +154,75 @@ When set to **100% (auto)**:
 - Windows work both crossing midnight (e.g. `22` to `8`) and within a single day (e.g. `1` to `6`); equal start and end hours disable night mode
 - All other levels (`0%`, `1%`, `5%`, `10%`, `25%`) ignore night mode
 
-## Display Layout
+## Display Design & Layout
 
-```
-┌─────────────────────────────────────┐
-│ 12:45          (white)      23.5°C  │ (gold)
-│ MON, 15 JAN    (cyan)       22.1°C  │ (orange)
-│ ~~~~~~~~ (gold trend line)          │ outside temp, 1 sample/min, last 2h
-│ Hum: 57%       (white)      1234 lx │ (white)
-└─────────────────────────────────────┘
-```
+The 320×172 landscape UI uses a 2-tier typographic hierarchy (`u8g2_font_logisoso38_tf` on the primary row, `u8g2_font_logisoso24_tf` on secondary rows) with shared per-row baselines and optical edge alignment (`x = 10` left, `x = 309` right). All 7 non-overlapping dirty regions flush independently through a single 16 KB RGB565 offscreen scratch buffer, with the full-width `300×44` trend chart rendered in two seamless `150×44` strips.
+
+| Live View | Placeholders & Stale |
+| :---: | :---: |
+| ![Live View](docs/images/ui-live.png) | ![Placeholders & Stale](docs/images/ui-placeholders.png) |
+
+| Dirty Region Spec |
+| :---: |
+| ![Dirty Region Spec](docs/images/ui-dirty-regions.png) |
 
 ### Data Formats & Staleness
 
 | Element | Color | Format | Placeholder | Stale After |
 |---------|-------|--------|-------------|-------------|
 | Time | White | `HH:MM` (local) | `--:--` | 60 min (counts in between) |
-| Date | Cyan `(0, 200, 255)` | `DAY, DD MON` | `---, -- ---` | 25 h (preserves prior text) |
+| Date | Ice-Cyan `(140, 238, 255)` | `DAY, DD MON` | `---, -- ---` | 25 h (preserves prior text) |
 | Outside Temp | Gold `(255, 215, 0)` | `%.1f°C` | `--°C` | 5 min |
 | Inside Temp | Orange `(255, 165, 0)` | `%.1f°C` | `--°C` | 5 min |
 | Humidity | White | `Hum: %.0f%` | `Hum: --%` | 5 min |
 | Illuminance | White | `%.0f lx` | `-- lx` | 5 min |
-| Trend Chart | Gold `(255, 215, 0)` | 120 × 1-min samples | Gaps for missing/stale | 5 min (via outside temp) |
+| Trend Chart | Gold `(255, 215, 0)` | 120 × 1-min samples (flash-persisted) | Dashed `#262626` midline / gaps | 5 min (via outside temp) |
 
 ## Project Structure
 
 ```
-Cargo.toml                  # Three-crate Cargo workspace
-.cargo/config.toml          # RISC-V target, linkall.x, espflash runner
+Cargo.toml                  # Four-crate Cargo workspace (Rust 2024, resolver v3)
+rust-toolchain.toml         # Stable toolchain + riscv32imac-unknown-none-elf target
+partitions.csv              # Explicit 8 MB partition table reserving 256 KB `trend` data partition
+.cargo/config.toml          # RISC-V target, linkall.x, espflash runner with partitions.csv
 build.rs                    # Thin wrapper invoking weather-config on config/app_config.toml
+docs/images/                # Display UI reference designs (live, placeholders, dirty-region spec)
 config/
 └── app_config.toml.example # Per-device configuration template
 crates/weather-core/        # Pure no_std host-testable domain logic
 ├── src/
 │   ├── backlight.rs        # Level cycle, 13-bit PWM duty math, night-mode logic
 │   ├── button.rs           # Debounced short/long press duration state machine
-│   ├── clock.rs            # UTC parsing, Gregorian calendar math, counting, rollover
-│   ├── layout.rs           # Canonical 320×172 display bounds, 7 dirty regions, text anchors
-│   ├── mqtt.rs             # URI parser & MAC-suffixed client ID formatter
+│   ├── clock.rs            # UTC parsing, Gregorian calendar math, counting, rollover, utc_minute
+│   ├── dashboard.rs        # Unified 1 Hz dashboard state machine (clock, night mode, trend, flash restore)
+│   ├── layout.rs           # Canonical 320×172 display bounds, 7 dirty regions, 2×150px trend strips, anchors
+│   ├── mqtt.rs             # URI/DNS parser, MAC-suffixed client ID formatter, CONNECT packet budget
+│   ├── mqtt_session.rs     # Outbound-only MQTT 5.0 keepalive & bounded ACK deadline policy
 │   ├── rgb.rs              # 192-step rainbow color wheel & animation cadence
 │   ├── sensors.rs          # Topic dispatch, strict float validation, staleness, formatting
 │   ├── text.rs             # Stack-allocated UTF-8 string helper
-│   ├── trend.rs            # 120-sample shift ring buffer, auto-scaled Y range, point projection
+│   ├── trend.rs            # 120-sample shift ring buffer, drift-free cadence, outage suppression, UTC gap reconcile, Y range, projection
+│   ├── trend_store.rs      # 256 KB wear-leveled CRC-32 flash ring store with safe torn-write recovery
 │   └── wifi.rs             # WiFi station reconnect backoff schedule
 └── tests/
+    ├── partition_table.rs  # Verifies partitions.csv reserves trend partition without overlap
     ├── spec_parity.rs      # Cross-module OpenSpec parity tests
     └── ui_layout.rs        # Production u8g2-fonts glyph-bounds & zero-clipping tests
+crates/weather-ui/          # Hardware-independent no_std dirty-region RGB565 renderer
+├── src/lib.rs              # RegionBlitter, WeatherUi, optical edge alignment, transactional cache
+└── tests/renderer.rs       # 320×172 framebuffer tests (flush counts, SPI retries, optical margins, trend seam)
 crates/weather-config/      # Compile-time TOML parser, validator, and Rust codegen
-├── src/lib.rs              # Reuses weather-core URI & length/range validation
+├── src/lib.rs              # Reuses weather-core URI, CONNECT budget & length/range validation
 └── tests/config_validation.rs
 src/                        # ESP32-C6 firmware
 ├── main.rs                 # Boot sequence & Embassy task spawning
 ├── config.rs               # Generated compile-time config constants
-├── state.rs                # Inter-task mutex, command channel, RGB toggle signal
-├── display/                # ST7789 SPI2 DMA, 13-bit LEDC backlight, dirty-region UI, ui_task
+├── state.rs                # Inter-task mutex, command channel, RGB toggle & trend save signals
+├── display/                # ST7789 SPI2 DMA, 13-bit LEDC backlight, weather-ui adapter, ui_task
 ├── input/                  # Debounced GPIO 9 BOOT button task
 ├── led/                    # GPIO 8 WS2812 RMT rainbow animation task
-└── net/                    # esp-radio WiFi STA, embassy-net stack, mountain-mqtt client
+├── storage/                # Dedicated 256 KB NOR-flash trend persistence & async storage_task
+└── net/                    # esp-radio WiFi STA, embassy-net stack, modular mountain-mqtt client
 ```
 
 ## Testing MQTT Topics

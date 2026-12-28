@@ -26,6 +26,16 @@ pub const MAX_TIMEZONE_OFFSET_HOURS: i8 = 14;
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
+/// Window on either side of UTC midnight (`00:00..00:59` and `23:00..23:59`) during which
+/// an out-of-order `system_date` / `system_time` MQTT update can skew the combined date by ±1 day.
+const MIDNIGHT_SKEW_WINDOW_SECS: i64 = 60 * 60;
+
+/// Maximum clock drift / `HH:MM` quantization tolerance when matching a ±1 day midnight skew.
+const MAX_ROLLOVER_DRIFT_SECS: i64 = 30 * 60;
+
+/// Days between `1970-01-01` and the trend-persistence epoch `2000-01-01`.
+const DAYS_2000_01_01: i64 = days_from_civil(2000, 1, 1);
+
 const MONTH_ABBREVS: [&str; 12] = [
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
 ];
@@ -107,12 +117,9 @@ impl Weekday {
 /// Calendar date in the proleptic Gregorian calendar (`YYYY-MM-DD`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CivilDate {
-    /// Gregorian year (e.g. `2026`).
-    pub year: i32,
-    /// Month in `1..=12`.
-    pub month: u8,
-    /// Day of month in `1..=31`.
-    pub day: u8,
+    year: i32,
+    month: u8,
+    day: u8,
 }
 
 impl CivilDate {
@@ -131,6 +138,24 @@ impl CivilDate {
             return Err(ParseDateError::InvalidDay);
         }
         Ok(Self { year, month, day })
+    }
+
+    /// Returns the Gregorian year (e.g. `2026`).
+    #[must_use]
+    pub const fn year(self) -> i32 {
+        self.year
+    }
+
+    /// Returns the month in `1..=12`.
+    #[must_use]
+    pub const fn month(self) -> u8 {
+        self.month
+    }
+
+    /// Returns the day of month in `1..=31`.
+    #[must_use]
+    pub const fn day(self) -> u8 {
+        self.day
     }
 
     /// Returns the weekday for this Gregorian date.
@@ -178,12 +203,9 @@ impl FromStr for CivilDate {
 /// Time of day (`HH:MM:SS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimeOfDay {
-    /// Hour in `0..=23`.
-    pub hour: u8,
-    /// Minute in `0..=59`.
-    pub minute: u8,
-    /// Second in `0..=59`.
-    pub second: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
 }
 
 impl TimeOfDay {
@@ -201,6 +223,24 @@ impl TimeOfDay {
             minute,
             second,
         })
+    }
+
+    /// Returns the hour in `0..=23`.
+    #[must_use]
+    pub const fn hour(self) -> u8 {
+        self.hour
+    }
+
+    /// Returns the minute in `0..=59`.
+    #[must_use]
+    pub const fn minute(self) -> u8 {
+        self.minute
+    }
+
+    /// Returns the second in `0..=59`.
+    #[must_use]
+    pub const fn second(self) -> u8 {
+        self.second
     }
 
     /// Formats this time as `"HH:MM"`.
@@ -303,7 +343,7 @@ impl LocalClock {
     }
 }
 
-/// Rendered clock strings and tracked local hour for UI updates and night-mode control.
+/// Rendered clock strings, tracked local hour, and UTC minute timestamp for UI and persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockSnapshot {
     /// Formatted `HH:MM` local time or `"--:--"`.
@@ -312,14 +352,37 @@ pub struct ClockSnapshot {
     pub date_text: FixedStr<16>,
     /// Most recently known local hour (`0..=23`), kept across transient clock outages.
     pub local_hour: Option<u8>,
+    /// Whole minutes since `2000-01-01 00:00 UTC` when both UTC time and date are fresh.
+    pub utc_minute: Option<i32>,
+}
+
+/// Previously resolved UTC instant used to reconcile ±1 day skew across UTC midnight
+/// when `system_date` and `system_time` MQTT messages arrive independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UtcAnchor {
+    /// Reconciled UTC seconds since `1970-01-01 00:00:00 UTC`.
+    utc_secs: i64,
+    /// Monotonic millisecond timestamp when `utc_secs` was evaluated.
+    at_ms: u64,
+}
+
+/// Established rollover day correction bound to a specific `Stamped<CivilDate>` reading
+/// so a delayed date topic does not snap backward once the midnight window passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DateRolloverCorrection {
+    source_date: Stamped<CivilDate>,
+    day_offset: i64,
 }
 
 /// Stateful clock formatter that preserves the last displayed date and local hour
-/// when date or time messages are temporarily absent.
+/// when date or time messages are temporarily absent, and reconciles ±1 day UTC midnight
+/// skew when `system_date` and `system_time` update in either order over MQTT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockTracker {
     last_date_text: FixedStr<16>,
     last_local_hour: Option<u8>,
+    last_utc: Option<UtcAnchor>,
+    date_correction: Option<DateRolloverCorrection>,
 }
 
 impl ClockTracker {
@@ -331,10 +394,13 @@ impl ClockTracker {
         Self {
             last_date_text,
             last_local_hour: None,
+            last_utc: None,
+            date_correction: None,
         }
     }
 
-    /// Evaluates UTC time/date readings at `now_ms`, updating preserved date/hour state.
+    /// Evaluates UTC time/date readings at `now_ms`, reconciling independent UTC midnight
+    /// message ordering and updating preserved date/hour state.
     #[must_use]
     pub fn update(
         &mut self,
@@ -343,7 +409,8 @@ impl ClockTracker {
         now_ms: u64,
         tz_offset_hours: i8,
     ) -> ClockSnapshot {
-        let resolved = evaluate_local_clock(utc_time, utc_date, now_ms, tz_offset_hours);
+        let reconciled_date = self.reconcile_utc_date(utc_time, utc_date, now_ms);
+        let resolved = evaluate_local_clock(utc_time, reconciled_date, now_ms, tz_offset_hours);
 
         let time_text = match resolved.time {
             Some(t) => {
@@ -358,11 +425,107 @@ impl ClockTracker {
             self.last_date_text = d.format_display();
         }
 
+        let utc_minute = evaluate_utc_minute(utc_time, reconciled_date, now_ms);
+
         ClockSnapshot {
             time_text,
             date_text: self.last_date_text.clone(),
             local_hour: self.last_local_hour,
+            utc_minute,
         }
+    }
+
+    /// Reconciles ±1 day skew when `system_date` and `system_time` MQTT topics straddle
+    /// UTC midnight in either arrival order, preserving an established rollover correction
+    /// for that `Stamped<CivilDate>` until a newer date arrives or expires.
+    fn reconcile_utc_date(
+        &mut self,
+        utc_time: Option<Stamped<TimeOfDay>>,
+        utc_date: Option<Stamped<CivilDate>>,
+        now_ms: u64,
+    ) -> Option<Stamped<CivilDate>> {
+        let Some(t_stamped) = utc_time else {
+            self.last_utc = None;
+            self.date_correction = None;
+            return utc_date;
+        };
+        if !t_stamped.is_fresh(now_ms, CLOCK_STALE_MS) {
+            self.last_utc = None;
+            self.date_correction = None;
+            return utc_date;
+        }
+        let d_stamped = utc_date?;
+        if !d_stamped.is_fresh(now_ms, DATE_STALE_MS) {
+            self.date_correction = None;
+            return utc_date;
+        }
+
+        let elapsed_s = (now_ms.saturating_sub(t_stamped.updated_at_ms) / 1000) as i64;
+        let time_s = t_stamped.value.seconds_since_midnight();
+        let raw_utc_days = days_from_civil(
+            d_stamped.value.year,
+            d_stamped.value.month,
+            d_stamped.value.day,
+        );
+
+        // Preserve any established rollover offset bound to this exact stamped date reading.
+        // A positive offset (delayed date after midnight) persists until a newer date arrives
+        // or expires; a negative offset (early date before midnight) applies only while the
+        // time payload is still pre-midnight.
+        let mut day_offset = match self.date_correction {
+            Some(corr) if corr.source_date == d_stamped => {
+                if corr.day_offset < 0 && time_s < SECONDS_PER_DAY - MIDNIGHT_SKEW_WINDOW_SECS {
+                    0
+                } else {
+                    corr.day_offset
+                }
+            }
+            _ => 0,
+        };
+
+        let candidate_utc_s = (raw_utc_days + day_offset) * SECONDS_PER_DAY + time_s + elapsed_s;
+        if let Some(anchor) = self.last_utc
+            && now_ms.saturating_sub(anchor.at_ms) < CLOCK_STALE_MS
+        {
+            let expected_utc_s =
+                anchor.utc_secs + (now_ms.saturating_sub(anchor.at_ms) / 1000) as i64;
+            let delta_s = candidate_utc_s - expected_utc_s;
+
+            // Order 1: `00:xx` time arrived before the updated UTC date (`D + 1`).
+            if time_s < MIDNIGHT_SKEW_WINDOW_SECS
+                && d_stamped.updated_at_ms < t_stamped.updated_at_ms
+                && (delta_s + SECONDS_PER_DAY).abs() <= MAX_ROLLOVER_DRIFT_SECS
+            {
+                day_offset += 1;
+            }
+            // Order 2: New UTC date (`D + 1`) arrived before `time` rolled past `00:00`.
+            else if time_s >= SECONDS_PER_DAY - MIDNIGHT_SKEW_WINDOW_SECS
+                && d_stamped.updated_at_ms != t_stamped.updated_at_ms
+                && (delta_s - SECONDS_PER_DAY).abs() <= MAX_ROLLOVER_DRIFT_SECS
+            {
+                day_offset -= 1;
+            }
+        }
+
+        self.date_correction = if day_offset == 0 {
+            None
+        } else {
+            Some(DateRolloverCorrection {
+                source_date: d_stamped,
+                day_offset,
+            })
+        };
+
+        let reconciled_days = raw_utc_days + day_offset;
+        self.last_utc = Some(UtcAnchor {
+            utc_secs: reconciled_days * SECONDS_PER_DAY + time_s + elapsed_s,
+            at_ms: now_ms,
+        });
+
+        Some(Stamped::new(
+            civil_from_days(reconciled_days),
+            d_stamped.updated_at_ms,
+        ))
     }
 
     /// Returns the most recently known local hour (`0..=23`), if any.
@@ -489,6 +652,45 @@ pub const fn evaluate_local_clock(
             date: None,
         }
     }
+}
+
+/// Computes whole minutes since `2000-01-01 00:00 UTC` when both UTC time and date are fresh.
+///
+/// Advances by `(now_ms - utc_time.updated_at_ms) / 1000` elapsed seconds. Returns `None`
+/// if either `utc_time` (`>= CLOCK_STALE_MS`) or `utc_date` (`>= DATE_STALE_MS`) is missing
+/// or stale, or if the result would overflow `i32`.
+#[must_use]
+pub const fn evaluate_utc_minute(
+    utc_time: Option<Stamped<TimeOfDay>>,
+    utc_date: Option<Stamped<CivilDate>>,
+    now_ms: u64,
+) -> Option<i32> {
+    let Some(t_stamped) = utc_time else {
+        return None;
+    };
+    if !t_stamped.is_fresh(now_ms, CLOCK_STALE_MS) {
+        return None;
+    }
+    let Some(d_stamped) = utc_date else {
+        return None;
+    };
+    if !d_stamped.is_fresh(now_ms, DATE_STALE_MS) {
+        return None;
+    }
+
+    let elapsed_s = (now_ms.saturating_sub(t_stamped.updated_at_ms) / 1000) as i64;
+    let time_s = t_stamped.value.seconds_since_midnight();
+    let utc_days = days_from_civil(
+        d_stamped.value.year,
+        d_stamped.value.month,
+        d_stamped.value.day,
+    );
+    let total_s = (utc_days - DAYS_2000_01_01) * SECONDS_PER_DAY + time_s + elapsed_s;
+    let minutes = total_s.div_euclid(60);
+    if minutes < i32::MIN as i64 || minutes > i32::MAX as i64 {
+        return None;
+    }
+    Some(minutes as i32)
 }
 
 const fn time_from_sec_of_day(sec_of_day: i64) -> TimeOfDay {
@@ -706,6 +908,19 @@ mod tests {
     }
 
     #[test]
+    fn civil_date_and_time_of_day_getters_expose_validated_components() {
+        let date = CivilDate::try_new(2026, 9, 25).unwrap();
+        assert_eq!(date.year(), 2026);
+        assert_eq!(date.month(), 9);
+        assert_eq!(date.day(), 25);
+
+        let time = TimeOfDay::try_new(22, 30, 45).unwrap();
+        assert_eq!(time.hour(), 22);
+        assert_eq!(time.minute(), 30);
+        assert_eq!(time.second(), 45);
+    }
+
+    #[test]
     fn civil_date_round_trips_across_centuries() {
         for days in [-50_000, -1, 0, 1, 19_782, 20_721, 50_000] {
             let c = civil_from_days(days);
@@ -746,5 +961,293 @@ mod tests {
             " 23:59:59\r\n".parse::<TimeOfDay>(),
             Ok(TimeOfDay::try_new(23, 59, 59).unwrap())
         );
+    }
+
+    #[test]
+    fn utc_minute_computes_epoch_dates_elapsed_rollover_and_staleness() {
+        let mut tracker = ClockTracker::new();
+
+        // Epoch: 2000-01-01 00:00 UTC -> 0
+        let epoch_date: CivilDate = "2000-01-01".parse().unwrap();
+        let midnight: TimeOfDay = "00:00:00".parse().unwrap();
+        let snap_epoch = tracker.update(
+            Some(Stamped::new(midnight, 0)),
+            Some(Stamped::new(epoch_date, 0)),
+            0,
+            3,
+        );
+        assert_eq!(snap_epoch.utc_minute, Some(0));
+
+        // 2026-12-28 15:50 UTC -> 9858 days * 1440 + 15*60 + 50 = 14_196_470
+        let date_2026: CivilDate = "2026-12-28".parse().unwrap();
+        let time_2026: TimeOfDay = "15:50:29".parse().unwrap();
+        let snap_2026 = tracker.update(
+            Some(Stamped::new(time_2026, 1_000)),
+            Some(Stamped::new(date_2026, 1_000)),
+            1_000,
+            3,
+        );
+        assert_eq!(snap_2026.utc_minute, Some(9_858 * 1_440 + 15 * 60 + 50));
+
+        // Elapsed seconds roll over minute and midnight boundaries
+        let year_end: CivilDate = "2026-12-31".parse().unwrap();
+        let late: TimeOfDay = "23:59:30".parse().unwrap();
+        let base_min = evaluate_utc_minute(
+            Some(Stamped::new(late, 5_000)),
+            Some(Stamped::new(year_end, 5_000)),
+            5_000,
+        )
+        .unwrap();
+        // +30s advances to 2027-01-01 00:00:00
+        let rolled = evaluate_utc_minute(
+            Some(Stamped::new(late, 5_000)),
+            Some(Stamped::new(year_end, 5_000)),
+            35_000,
+        );
+        assert_eq!(rolled, Some(base_min + 1));
+
+        // Missing or stale time/date yields None
+        assert_eq!(
+            evaluate_utc_minute(Some(Stamped::new(late, 0)), None, 0),
+            None
+        );
+        assert_eq!(
+            evaluate_utc_minute(None, Some(Stamped::new(year_end, 0)), 0),
+            None
+        );
+        assert_eq!(
+            evaluate_utc_minute(
+                Some(Stamped::new(late, 0)),
+                Some(Stamped::new(year_end, 0)),
+                CLOCK_STALE_MS,
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_utc_minute(
+                Some(Stamped::new(late, DATE_STALE_MS)),
+                Some(Stamped::new(year_end, 0)),
+                DATE_STALE_MS,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn utc_midnight_time_before_date_reconciles_rollover_and_converges() {
+        let mut tracker = ClockTracker::new();
+        let d1: CivilDate = "2000-01-01".parse().unwrap();
+        let d2: CivilDate = "2000-01-02".parse().unwrap();
+        let t_late: TimeOfDay = "23:59".parse().unwrap();
+        let t_mid: TimeOfDay = "00:00".parse().unwrap();
+
+        // 2000-01-01 23:59 UTC -> minute 1439.
+        let s1 = tracker.update(
+            Some(Stamped::new(t_late, 1_000)),
+            Some(Stamped::new(d1, 1_000)),
+            1_000,
+            0,
+        );
+        assert_eq!(s1.utc_minute, Some(1439));
+        assert_eq!(s1.date_text, "SAT, 01 JAN");
+
+        // 60s later: 00:00 arrives while date is still 2000-01-01 (delayed).
+        let s2 = tracker.update(
+            Some(Stamped::new(t_mid, 61_000)),
+            Some(Stamped::new(d1, 1_000)),
+            61_000,
+            0,
+        );
+        assert_eq!(s2.utc_minute, Some(1440));
+        assert_eq!(s2.time_text, "00:00");
+        assert_eq!(s2.date_text, "SUN, 02 JAN");
+
+        // Date 2000-01-02 arrives 5s later -> converges smoothly without jumping.
+        let s3 = tracker.update(
+            Some(Stamped::new(t_mid, 61_000)),
+            Some(Stamped::new(d2, 66_000)),
+            66_000,
+            0,
+        );
+        assert_eq!(s3.utc_minute, Some(1440));
+        assert_eq!(s3.date_text, "SUN, 02 JAN");
+
+        // Also handle HH:MM quantization where 00:00 arrives only 2s after 23:59 (e.g. 23:59:58 -> 00:00:00).
+        let mut tracker_q = ClockTracker::new();
+        let _ = tracker_q.update(
+            Some(Stamped::new(t_late, 1_000)),
+            Some(Stamped::new(d1, 1_000)),
+            1_000,
+            0,
+        );
+        let sq = tracker_q.update(
+            Some(Stamped::new(t_mid, 3_000)),
+            Some(Stamped::new(d1, 1_000)),
+            3_000,
+            0,
+        );
+        assert_eq!(sq.utc_minute, Some(1440));
+        assert_eq!(sq.date_text, "SUN, 02 JAN");
+    }
+
+    #[test]
+    fn utc_midnight_date_before_time_reconciles_rollover_and_converges() {
+        let mut tracker = ClockTracker::new();
+        let d1: CivilDate = "2000-01-01".parse().unwrap();
+        let d2: CivilDate = "2000-01-02".parse().unwrap();
+        let t_late: TimeOfDay = "23:59:50".parse().unwrap();
+        let t_late2: TimeOfDay = "23:59:58".parse().unwrap();
+        let t_mid: TimeOfDay = "00:00:01".parse().unwrap();
+
+        let s1 = tracker.update(
+            Some(Stamped::new(t_late, 1_000)),
+            Some(Stamped::new(d1, 1_000)),
+            1_000,
+            0,
+        );
+        assert_eq!(s1.utc_minute, Some(1439));
+        assert_eq!(s1.date_text, "SAT, 01 JAN");
+
+        // New date 2000-01-02 arrives 5s early while time is still 23:59:50 (elapsed +5s = 23:59:55).
+        let s2 = tracker.update(
+            Some(Stamped::new(t_late, 1_000)),
+            Some(Stamped::new(d2, 6_000)),
+            6_000,
+            0,
+        );
+        assert_eq!(s2.utc_minute, Some(1439));
+        assert_eq!(s2.date_text, "SAT, 01 JAN");
+
+        // Another pre-midnight time update (23:59:58) still holds 2000-01-01 without jumping +1 day.
+        let s3 = tracker.update(
+            Some(Stamped::new(t_late2, 9_000)),
+            Some(Stamped::new(d2, 6_000)),
+            9_000,
+            0,
+        );
+        assert_eq!(s3.utc_minute, Some(1439));
+        assert_eq!(s3.date_text, "SAT, 01 JAN");
+
+        // Monotonic counting crosses midnight before 00:00 MQTT message arrives -> minute 1440.
+        let s4 = tracker.update(
+            Some(Stamped::new(t_late2, 9_000)),
+            Some(Stamped::new(d2, 6_000)),
+            11_000,
+            0,
+        );
+        assert_eq!(s4.utc_minute, Some(1440));
+        assert_eq!(s4.date_text, "SUN, 02 JAN");
+
+        // Post-midnight time 00:00:01 arrives -> converges cleanly on 2000-01-02 minute 1440.
+        let s5 = tracker.update(
+            Some(Stamped::new(t_mid, 12_000)),
+            Some(Stamped::new(d2, 6_000)),
+            12_000,
+            0,
+        );
+        assert_eq!(s5.utc_minute, Some(1440));
+        assert_eq!(s5.date_text, "SUN, 02 JAN");
+    }
+
+    #[test]
+    fn subsequent_explicit_date_correction_is_honored() {
+        let d1: CivilDate = "2000-01-01".parse().unwrap();
+        let d2: CivilDate = "2000-01-02".parse().unwrap();
+        let t_mid: TimeOfDay = "00:00:00".parse().unwrap();
+
+        // Case A: Cold boot received stale retained date 2000-01-01 at 00:00:00, then broker
+        // publishes corrected date 2000-01-02 5s later -> must adopt 2000-01-02 immediately.
+        let mut tracker_a = ClockTracker::new();
+        let a1 = tracker_a.update(
+            Some(Stamped::new(t_mid, 1_000)),
+            Some(Stamped::new(d1, 1_000)),
+            1_000,
+            0,
+        );
+        assert_eq!(a1.utc_minute, Some(0));
+
+        let a2 = tracker_a.update(
+            Some(Stamped::new(t_mid, 1_000)),
+            Some(Stamped::new(d2, 6_000)),
+            6_000,
+            0,
+        );
+        assert_eq!(a2.utc_minute, Some(1440));
+        assert_eq!(a2.date_text, "SUN, 02 JAN");
+
+        // Case B: After midnight rollover reconciled to 2000-01-02, an explicit newer date
+        // message stating 2000-01-01 overrides the rollover adjustment.
+        let mut tracker_b = ClockTracker::new();
+        let t_late: TimeOfDay = "23:59".parse().unwrap();
+        let _ = tracker_b.update(
+            Some(Stamped::new(t_late, 1_000)),
+            Some(Stamped::new(d1, 1_000)),
+            1_000,
+            0,
+        );
+        let b2 = tracker_b.update(
+            Some(Stamped::new(t_mid, 61_000)),
+            Some(Stamped::new(d1, 1_000)),
+            61_000,
+            0,
+        );
+        assert_eq!(b2.utc_minute, Some(1440));
+
+        let b3 = tracker_b.update(
+            Some(Stamped::new(t_mid, 61_000)),
+            Some(Stamped::new(d1, 65_000)),
+            65_000,
+            0,
+        );
+        assert_eq!(b3.utc_minute, Some(0));
+        assert_eq!(b3.date_text, "SAT, 01 JAN");
+    }
+
+    #[test]
+    fn established_rollover_persists_past_01_00_until_new_date_arrives() {
+        let mut tracker = ClockTracker::new();
+        let d1: CivilDate = "2000-01-01".parse().unwrap();
+        let d2: CivilDate = "2000-01-02".parse().unwrap();
+
+        // Start at 23:59 with date 2000-01-01 (ts = 1_000).
+        let s0 = tracker.update(
+            Some(Stamped::new("23:59".parse().unwrap(), 1_000)),
+            Some(Stamped::new(d1, 1_000)),
+            1_000,
+            0,
+        );
+        assert_eq!(s0.utc_minute, Some(1439));
+
+        // Simulate time updating every minute from 00:00 through 02:30 while date topic
+        // stops updating (remains stamped at ts = 1_000).
+        for minute_after_midnight in 0..=150_u64 {
+            let now_ms = 1_000 + (minute_after_midnight + 1) * 60_000;
+            let hh = (minute_after_midnight / 60) as u8;
+            let mm = (minute_after_midnight % 60) as u8;
+            let t = TimeOfDay::try_new(hh, mm, 0).unwrap();
+            let snap = tracker.update(
+                Some(Stamped::new(t, now_ms)),
+                Some(Stamped::new(d1, 1_000)),
+                now_ms,
+                0,
+            );
+            assert_eq!(
+                snap.utc_minute,
+                Some(1440 + minute_after_midnight as i32),
+                "unexpected jump at {hh:02}:{mm:02}"
+            );
+            assert_eq!(snap.date_text, "SUN, 02 JAN");
+        }
+
+        // Delayed date 2000-01-02 finally arrives at 02:31 -> converges cleanly without jumping.
+        let t_final = 1_000 + 152 * 60_000;
+        let final_snap = tracker.update(
+            Some(Stamped::new(TimeOfDay::try_new(2, 31, 0).unwrap(), t_final)),
+            Some(Stamped::new(d2, t_final)),
+            t_final,
+            0,
+        );
+        assert_eq!(final_snap.utc_minute, Some(1440 + 151));
+        assert_eq!(final_snap.date_text, "SUN, 02 JAN");
     }
 }

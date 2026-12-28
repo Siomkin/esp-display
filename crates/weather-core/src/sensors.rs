@@ -58,11 +58,133 @@ pub enum SensorField {
     SystemTime,
 }
 
+impl SensorField {
+    const ALL: [Self; 6] = [
+        Self::TempOutside,
+        Self::TempInside,
+        Self::Humidity,
+        Self::Illuminance,
+        Self::SystemDate,
+        Self::SystemTime,
+    ];
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::TempOutside => 1 << 0,
+            Self::TempInside => 1 << 1,
+            Self::Humidity => 1 << 2,
+            Self::Illuminance => 1 << 3,
+            Self::SystemDate => 1 << 4,
+            Self::SystemTime => 1 << 5,
+        }
+    }
+}
+
+/// Bitset of [`SensorField`]s updated by a single MQTT publish event.
+///
+/// Supports configurations where multiple sensor fields intentionally share the same topic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct UpdatedFields(u8);
+
+impl UpdatedFields {
+    /// Returns an empty field set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Returns a set containing only `field`.
+    #[must_use]
+    pub const fn single(field: SensorField) -> Self {
+        Self(field.bit())
+    }
+
+    /// Inserts `field` into the set.
+    pub const fn insert(&mut self, field: SensorField) {
+        self.0 |= field.bit();
+    }
+
+    /// Returns `true` if `field` is present in the set.
+    #[must_use]
+    pub const fn contains(self, field: SensorField) -> bool {
+        (self.0 & field.bit()) != 0
+    }
+
+    /// Returns `true` when no fields are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns the number of fields in the set.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Iterates over all updated fields in canonical [`SensorField`] order.
+    #[must_use]
+    pub const fn iter(self) -> UpdatedFieldsIter {
+        UpdatedFieldsIter {
+            fields: self,
+            index: 0,
+        }
+    }
+}
+
+impl From<SensorField> for UpdatedFields {
+    fn from(field: SensorField) -> Self {
+        Self::single(field)
+    }
+}
+
+impl IntoIterator for UpdatedFields {
+    type Item = SensorField;
+    type IntoIter = UpdatedFieldsIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over the [`SensorField`]s stored in an [`UpdatedFields`] set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdatedFieldsIter {
+    fields: UpdatedFields,
+    index: usize,
+}
+
+impl Iterator for UpdatedFieldsIter {
+    type Item = SensorField;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.index < SensorField::ALL.len() {
+            let field = SensorField::ALL[self.index];
+            self.index += 1;
+            if self.fields.contains(field) {
+                return Some(field);
+            }
+        }
+        None
+    }
+}
+
+/// Typed value stored for a single [`SensorField`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IngestedValue {
+    /// Finite numeric reading (temperature in °C, humidity in %, or illuminance in lx).
+    Number(f32),
+    /// Parsed UTC calendar date.
+    Date(CivilDate),
+    /// Parsed UTC time of day.
+    Time(TimeOfDay),
+}
+
 /// Result of dispatching a validated MQTT message into [`SensorState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IngestOutcome {
-    /// Message matched a configured topic and updated that field.
-    Updated(SensorField),
+    /// Message matched one or more configured topics and updated those fields.
+    Updated(UpdatedFields),
     /// Message passed size checks but did not match any configured topic.
     UnknownTopic,
 }
@@ -159,7 +281,8 @@ impl SensorState {
 
     /// Validates and ingests an MQTT publish event at monotonic timestamp `now_ms`.
     ///
-    /// Invalid payloads are rejected without overwriting any previously stored reading.
+    /// Every configured field whose topic matches `topic` is updated atomically. If the
+    /// payload fails validation for any matching field, no fields are overwritten.
     ///
     /// # Errors
     ///
@@ -188,36 +311,124 @@ impl SensorState {
 
         let text = core::str::from_utf8(payload).map_err(|_| IngestError::InvalidUtf8)?;
 
+        let mut matched = UpdatedFields::empty();
+        let mut float_val: Option<f32> = None;
+        let mut date_val: Option<CivilDate> = None;
+        let mut time_val: Option<TimeOfDay> = None;
+
+        let mut parse_float = || -> Result<f32, IngestError> {
+            if let Some(v) = float_val {
+                Ok(v)
+            } else {
+                let v = parse_finite_f32(text).ok_or(IngestError::InvalidFloat)?;
+                float_val = Some(v);
+                Ok(v)
+            }
+        };
+
         if topic == topics.temp_outside {
-            let value = parse_finite_f32(text).ok_or(IngestError::InvalidFloat)?;
-            self.temp_outside = Some(Stamped::new(value, now_ms));
-            Ok(IngestOutcome::Updated(SensorField::TempOutside))
-        } else if topic == topics.temp_inside {
-            let value = parse_finite_f32(text).ok_or(IngestError::InvalidFloat)?;
-            self.temp_inside = Some(Stamped::new(value, now_ms));
-            Ok(IngestOutcome::Updated(SensorField::TempInside))
-        } else if topic == topics.humidity {
-            let value = parse_finite_f32(text).ok_or(IngestError::InvalidFloat)?;
-            self.humidity = Some(Stamped::new(value, now_ms));
-            Ok(IngestOutcome::Updated(SensorField::Humidity))
-        } else if topic == topics.illuminance {
-            let value = parse_finite_f32(text).ok_or(IngestError::InvalidFloat)?;
-            self.illuminance = Some(Stamped::new(value, now_ms));
-            Ok(IngestOutcome::Updated(SensorField::Illuminance))
-        } else if topic == topics.system_date {
+            parse_float()?;
+            matched.insert(SensorField::TempOutside);
+        }
+        if topic == topics.temp_inside {
+            parse_float()?;
+            matched.insert(SensorField::TempInside);
+        }
+        if topic == topics.humidity {
+            parse_float()?;
+            matched.insert(SensorField::Humidity);
+        }
+        if topic == topics.illuminance {
+            parse_float()?;
+            matched.insert(SensorField::Illuminance);
+        }
+        if topic == topics.system_date {
             let value = text
                 .parse::<CivilDate>()
                 .map_err(|_| IngestError::InvalidDate)?;
-            self.system_date = Some(Stamped::new(value, now_ms));
-            Ok(IngestOutcome::Updated(SensorField::SystemDate))
-        } else if topic == topics.system_time {
+            date_val = Some(value);
+            matched.insert(SensorField::SystemDate);
+        }
+        if topic == topics.system_time {
             let value = text
                 .parse::<TimeOfDay>()
                 .map_err(|_| IngestError::InvalidTime)?;
-            self.system_time = Some(Stamped::new(value, now_ms));
-            Ok(IngestOutcome::Updated(SensorField::SystemTime))
-        } else {
-            Ok(IngestOutcome::UnknownTopic)
+            time_val = Some(value);
+            matched.insert(SensorField::SystemTime);
+        }
+
+        if matched.is_empty() {
+            return Ok(IngestOutcome::UnknownTopic);
+        }
+
+        if matched.contains(SensorField::TempOutside) {
+            self.temp_outside = Some(Stamped::new(
+                float_val.expect("float parsed when TempOutside matched"),
+                now_ms,
+            ));
+        }
+        if matched.contains(SensorField::TempInside) {
+            self.temp_inside = Some(Stamped::new(
+                float_val.expect("float parsed when TempInside matched"),
+                now_ms,
+            ));
+        }
+        if matched.contains(SensorField::Humidity) {
+            self.humidity = Some(Stamped::new(
+                float_val.expect("float parsed when Humidity matched"),
+                now_ms,
+            ));
+        }
+        if matched.contains(SensorField::Illuminance) {
+            self.illuminance = Some(Stamped::new(
+                float_val.expect("float parsed when Illuminance matched"),
+                now_ms,
+            ));
+        }
+        if matched.contains(SensorField::SystemDate) {
+            self.system_date = Some(Stamped::new(
+                date_val.expect("date parsed when SystemDate matched"),
+                now_ms,
+            ));
+        }
+        if matched.contains(SensorField::SystemTime) {
+            self.system_time = Some(Stamped::new(
+                time_val.expect("time parsed when SystemTime matched"),
+                now_ms,
+            ));
+        }
+
+        Ok(IngestOutcome::Updated(matched))
+    }
+
+    /// Returns the most recently stored value for `field` without evaluating staleness.
+    #[must_use]
+    pub const fn latest_value(&self, field: SensorField) -> Option<IngestedValue> {
+        match field {
+            SensorField::TempOutside => match self.temp_outside {
+                Some(r) => Some(IngestedValue::Number(r.value)),
+                None => None,
+            },
+            SensorField::TempInside => match self.temp_inside {
+                Some(r) => Some(IngestedValue::Number(r.value)),
+                None => None,
+            },
+            SensorField::Humidity => match self.humidity {
+                Some(r) => Some(IngestedValue::Number(r.value)),
+                None => None,
+            },
+            SensorField::Illuminance => match self.illuminance {
+                Some(r) => Some(IngestedValue::Number(r.value)),
+                None => None,
+            },
+            SensorField::SystemDate => match self.system_date {
+                Some(r) => Some(IngestedValue::Date(r.value)),
+                None => None,
+            },
+            SensorField::SystemTime => match self.system_time {
+                Some(r) => Some(IngestedValue::Time(r.value)),
+                None => None,
+            },
         }
     }
 
@@ -356,19 +567,27 @@ mod tests {
         let mut state = SensorState::new();
         assert_eq!(
             state.ingest(&TOPICS, TOPICS.temp_outside, "23.5", 1_000),
-            Ok(IngestOutcome::Updated(SensorField::TempOutside))
+            Ok(IngestOutcome::Updated(UpdatedFields::single(
+                SensorField::TempOutside
+            )))
         );
         assert_eq!(
             state.ingest(&TOPICS, TOPICS.temp_inside, " 22.14 \n", 1_000),
-            Ok(IngestOutcome::Updated(SensorField::TempInside))
+            Ok(IngestOutcome::Updated(UpdatedFields::single(
+                SensorField::TempInside
+            )))
         );
         assert_eq!(
             state.ingest(&TOPICS, TOPICS.humidity, "57.2", 1_000),
-            Ok(IngestOutcome::Updated(SensorField::Humidity))
+            Ok(IngestOutcome::Updated(UpdatedFields::single(
+                SensorField::Humidity
+            )))
         );
         assert_eq!(
             state.ingest(&TOPICS, TOPICS.illuminance, "1234.4", 1_000),
-            Ok(IngestOutcome::Updated(SensorField::Illuminance))
+            Ok(IngestOutcome::Updated(UpdatedFields::single(
+                SensorField::Illuminance
+            )))
         );
 
         let snap = state.snapshot(2_000);
@@ -376,6 +595,44 @@ mod tests {
         assert_eq!(format_temperature(snap.temp_inside), "22.1°C");
         assert_eq!(format_humidity(snap.humidity), "Hum: 57%");
         assert_eq!(format_illuminance(snap.illuminance), "1234 lx");
+    }
+
+    #[test]
+    fn duplicate_topics_update_all_matching_fields_atomically() {
+        let aliased = TopicMap {
+            temp_outside: "/devices/shared/temp",
+            temp_inside: "/devices/shared/temp",
+            humidity: "/devices/humidity/controls/humidity",
+            illuminance: "/devices/light/controls/illuminance",
+            system_date: "/devices/time/controls/date",
+            system_time: "/devices/time/controls/time",
+        };
+        let mut state = SensorState::new();
+
+        let outcome = state
+            .ingest(&aliased, "/devices/shared/temp", "21.5", 1_000)
+            .unwrap();
+        let mut expected = UpdatedFields::empty();
+        expected.insert(SensorField::TempOutside);
+        expected.insert(SensorField::TempInside);
+        assert_eq!(outcome, IngestOutcome::Updated(expected));
+        assert_eq!(expected.len(), 2);
+
+        let snap = state.snapshot(1_000);
+        assert_eq!(snap.temp_outside, Some(21.5));
+        assert_eq!(snap.temp_inside, Some(21.5));
+
+        // Conflicting alias (float + date on the same topic) must not partially update either field.
+        let conflicting = TopicMap {
+            temp_outside: "/devices/bad",
+            system_date: "/devices/bad",
+            ..TOPICS
+        };
+        assert_eq!(
+            state.ingest(&conflicting, "/devices/bad", "19.0", 2_000),
+            Err(IngestError::InvalidDate)
+        );
+        assert_eq!(state.snapshot(2_000).temp_outside, Some(21.5));
     }
 
     #[test]
@@ -535,11 +792,15 @@ mod tests {
         let mut state = SensorState::new();
         assert_eq!(
             state.ingest(&TOPICS, TOPICS.system_date, " 2026-09-25 \r\n", 1_000),
-            Ok(IngestOutcome::Updated(SensorField::SystemDate))
+            Ok(IngestOutcome::Updated(UpdatedFields::single(
+                SensorField::SystemDate
+            )))
         );
         assert_eq!(
             state.ingest(&TOPICS, TOPICS.system_time, " 22:30:15 \n", 1_000),
-            Ok(IngestOutcome::Updated(SensorField::SystemTime))
+            Ok(IngestOutcome::Updated(UpdatedFields::single(
+                SensorField::SystemTime
+            )))
         );
 
         for bad_date in ["2026-02-29", "not-a-date", "2026-13-01", "   "] {

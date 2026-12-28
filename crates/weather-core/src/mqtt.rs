@@ -8,6 +8,21 @@ use crate::text::FixedStr;
 /// Default unencrypted MQTT broker TCP port.
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
 
+/// Default MQTT keepalive interval advertised to the broker in seconds.
+pub const DEFAULT_MQTT_KEEPALIVE_SECS: u16 = 30;
+
+/// Scratch buffer size (in bytes) for encoding/decoding a single MQTT packet.
+///
+/// Advertised to the broker via MQTT 5.0 `MaximumPacketSize` and enforced at build time
+/// against the complete encoded `CONNECT` packet length.
+pub const MQTT_PACKET_BUF_SIZE: usize = 1024;
+
+/// Maximum RFC 1035 DNS hostname length in bytes.
+pub const MAX_HOSTNAME_LEN: usize = 253;
+
+/// Maximum RFC 1035 DNS label length in bytes.
+pub const MAX_DNS_LABEL_LEN: usize = 63;
+
 /// Maximum formatted MQTT client ID length in bytes (matches the 48-byte C buffer).
 pub const MAX_CLIENT_ID_LEN: usize = 48;
 
@@ -16,6 +31,14 @@ const MAC_SUFFIX_LEN: usize = 7;
 
 /// Maximum client ID prefix length that fits with the `-xxxxxx` MAC suffix.
 pub const MAX_CLIENT_ID_PREFIX_LEN: usize = MAX_CLIENT_ID_LEN - MAC_SUFFIX_LEN;
+
+/// Fixed variable-header bytes in an MQTT 5.0 `CONNECT` packet:
+/// 6 B protocol name (`\0\x04MQTT`) + 1 B version (`5`) + 1 B flags + 2 B keepalive.
+const CONNECT_VARIABLE_HEADER_BASE_LEN: usize = 10;
+
+/// Encoded `CONNECT` properties emitted by the firmware:
+/// 1 B properties length (`8`) + 3 B `TopicAliasMaximum(0)` + 5 B `MaximumPacketSize(u32)`.
+const CONNECT_PROPERTIES_ENCODED_LEN: usize = 1 + 3 + 5;
 
 /// Parsed `mqtt://host[:port]` broker endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,18 +144,64 @@ pub fn parse_broker_uri(uri: &str) -> Result<BrokerUri<'_>, UriError> {
 }
 
 fn is_valid_host(host: &str) -> bool {
-    if host.is_empty() {
+    if host.is_empty() || host.len() > MAX_HOSTNAME_LEN {
         return false;
     }
     host.split('.').all(|label| {
         let bytes = label.as_bytes();
         !bytes.is_empty()
+            && bytes.len() <= MAX_DNS_LABEL_LEN
             && bytes.first() != Some(&b'-')
             && bytes.last() != Some(&b'-')
             && bytes
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
     })
+}
+
+/// Computes the exact MQTT 5.0 `CONNECT` packet wire size in bytes for the firmware's
+/// fixed property set (`TopicAliasMaximum` + `MaximumPacketSize`), runtime `-xxxxxx` MAC
+/// client-ID suffix, and optional normalized username/password.
+#[must_use]
+pub const fn connect_packet_len(
+    client_id_prefix_len: usize,
+    username_len: Option<usize>,
+    password_len: Option<usize>,
+) -> usize {
+    let client_id_encoded = 2_usize
+        .saturating_add(client_id_prefix_len)
+        .saturating_add(MAC_SUFFIX_LEN);
+    let username_encoded = match username_len {
+        Some(len) => 2_usize.saturating_add(len),
+        None => 0,
+    };
+    let password_encoded = match password_len {
+        Some(len) => 2_usize.saturating_add(len),
+        None => 0,
+    };
+
+    let remaining_len = CONNECT_VARIABLE_HEADER_BASE_LEN
+        .saturating_add(CONNECT_PROPERTIES_ENCODED_LEN)
+        .saturating_add(client_id_encoded)
+        .saturating_add(username_encoded)
+        .saturating_add(password_encoded);
+
+    let varint_len = mqtt_varint_len(remaining_len);
+    1_usize
+        .saturating_add(varint_len)
+        .saturating_add(remaining_len)
+}
+
+const fn mqtt_varint_len(value: usize) -> usize {
+    if value <= 127 {
+        1
+    } else if value <= 16_383 {
+        2
+    } else if value <= 2_097_151 {
+        3
+    } else {
+        4
+    }
 }
 
 /// Formats a unique per-board MQTT client ID as `{prefix}-{mac[3]:02x}{mac[4]:02x}{mac[5]:02x}`.
@@ -317,5 +386,46 @@ mod tests {
     fn normalizes_optional_credentials() {
         assert_eq!(normalize_credential(""), None);
         assert_eq!(normalize_credential("user"), Some("user"));
+    }
+
+    #[test]
+    fn enforces_rfc1035_dns_label_and_hostname_length_limits() {
+        // 63-byte single label accepted; 64-byte label rejected.
+        let label_63 = "a".repeat(MAX_DNS_LABEL_LEN);
+        let label_64 = "a".repeat(MAX_DNS_LABEL_LEN + 1);
+        assert!(parse_broker_uri(&format!("mqtt://{label_63}.local")).is_ok());
+        assert_eq!(
+            parse_broker_uri(&format!("mqtt://{label_64}.local")),
+            Err(UriError::InvalidHost)
+        );
+
+        // 253-byte hostname (63 + 1 + 63 + 1 + 63 + 1 + 61 = 253) accepted; 254 rejected.
+        let label_61 = "b".repeat(61);
+        let label_62 = "b".repeat(62);
+        let host_253 = format!("{label_63}.{label_63}.{label_63}.{label_61}");
+        let host_254 = format!("{label_63}.{label_63}.{label_63}.{label_62}");
+        assert_eq!(host_253.len(), MAX_HOSTNAME_LEN);
+        assert_eq!(host_254.len(), MAX_HOSTNAME_LEN + 1);
+
+        assert!(parse_broker_uri(&format!("mqtt://{host_253}:1883")).is_ok());
+        assert_eq!(
+            parse_broker_uri(&format!("mqtt://{host_254}:1883")),
+            Err(UriError::InvalidHost)
+        );
+    }
+
+    #[test]
+    fn computes_exact_mqtt_v5_connect_packet_wire_length() {
+        // Anonymous: remaining = 10 + 9 + (2 + 10 + 7) = 38 (<= 127 -> 1B varint) -> total = 40.
+        assert_eq!(connect_packet_len(10, None, None), 40);
+
+        // With username (4B) and password (4B):
+        // remaining = 19 + (2 + 10 + 7) + (2 + 4) + (2 + 4) = 50 -> total = 52.
+        assert_eq!(connect_packet_len(10, Some(4), Some(4)), 52);
+
+        // Varint boundary: remaining = 127 -> 1B varint (total 129); remaining = 128 -> 2B varint (total 131).
+        // remaining = 19 + (2 + 1 + 7) + (2 + user_len) = 31 + user_len.
+        assert_eq!(connect_packet_len(1, Some(96), None), 129);
+        assert_eq!(connect_packet_len(1, Some(97), None), 131);
     }
 }

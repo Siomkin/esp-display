@@ -13,7 +13,8 @@ use serde::Deserialize;
 use weather_core::backlight::NightWindow;
 use weather_core::clock::{MAX_TIMEZONE_OFFSET_HOURS, MIN_TIMEZONE_OFFSET_HOURS};
 use weather_core::mqtt::{
-    MAX_CLIENT_ID_PREFIX_LEN, UriError, normalize_credential, parse_broker_uri,
+    MAX_CLIENT_ID_PREFIX_LEN, MQTT_PACKET_BUF_SIZE, UriError, connect_packet_len,
+    normalize_credential, parse_broker_uri,
 };
 use weather_core::sensors::MAX_TOPIC_LEN;
 
@@ -55,11 +56,19 @@ pub enum ConfigError {
         source: io::Error,
     },
     /// TOML syntax error, missing required field, type mismatch, or unknown field.
+    ///
+    /// Intentionally stores only the file path, 1-based `(line, column)` location, and
+    /// parser diagnostic message — never the raw `toml::de::Error` or source line text —
+    /// so credentials in the TOML file cannot leak through `Display` or `Debug`.
     ParseToml {
         /// Source file path when parsed from disk, or `None` when parsed from a string.
         path: Option<PathBuf>,
-        /// Underlying TOML deserialization error.
-        source: toml::de::Error,
+        /// 1-based line number where parsing failed, if available.
+        line: Option<usize>,
+        /// 1-based column number where parsing failed, if available.
+        column: Option<usize>,
+        /// Diagnostic message reported by the TOML parser (without source line context).
+        message: String,
     },
     /// A required string field was empty or whitespace-only.
     EmptyField {
@@ -77,6 +86,15 @@ pub enum ConfigError {
         max_len: usize,
         /// Observed length in bytes.
         actual_len: usize,
+    },
+    /// Complete encoded MQTT 5.0 `CONNECT` packet exceeds the firmware packet buffer.
+    ///
+    /// Intentionally stores only byte counts and never credential values.
+    ConnectPacketTooLarge {
+        /// Maximum permitted encoded `CONNECT` packet size in bytes.
+        max_bytes: usize,
+        /// Computed encoded `CONNECT` packet size in bytes.
+        actual_bytes: usize,
     },
     /// `mqtt.broker_uri` did not satisfy `weather_core::mqtt::parse_broker_uri`.
     InvalidBrokerUri(UriError),
@@ -108,16 +126,27 @@ impl fmt::Display for ConfigError {
                 write!(f, "failed to write `{}`: {source}", path.display())
             }
             Self::ParseToml {
-                path: Some(path),
-                source,
-            } => write!(
-                f,
-                "invalid TOML configuration in `{}`: {source}",
-                path.display()
-            ),
-            Self::ParseToml { path: None, source } => {
-                write!(f, "invalid TOML configuration: {source}")
-            }
+                path,
+                line,
+                column,
+                message,
+            } => match (path, line, column) {
+                (Some(path), Some(line), Some(column)) => write!(
+                    f,
+                    "invalid TOML configuration in `{}` at line {line}, column {column}: {message}",
+                    path.display()
+                ),
+                (Some(path), _, _) => write!(
+                    f,
+                    "invalid TOML configuration in `{}`: {message}",
+                    path.display()
+                ),
+                (None, Some(line), Some(column)) => write!(
+                    f,
+                    "invalid TOML configuration at line {line}, column {column}: {message}"
+                ),
+                (None, _, _) => write!(f, "invalid TOML configuration: {message}"),
+            },
             Self::EmptyField { field } => write!(f, "`{field}` must not be empty"),
             Self::FieldTooLong {
                 field,
@@ -126,6 +155,13 @@ impl fmt::Display for ConfigError {
             } => write!(
                 f,
                 "`{field}` exceeds maximum length of {max_len} bytes (got {actual_len} bytes)"
+            ),
+            Self::ConnectPacketTooLarge {
+                max_bytes,
+                actual_bytes,
+            } => write!(
+                f,
+                "encoded MQTT CONNECT packet ({actual_bytes} bytes) exceeds firmware buffer limit of {max_bytes} bytes; shorten `mqtt.username`, `mqtt.password`, or `mqtt.client_id`"
             ),
             Self::InvalidBrokerUri(err) => write!(f, "invalid `mqtt.broker_uri`: {err}"),
             Self::OutOfRange {
@@ -145,27 +181,52 @@ impl Error for ConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::ReadFile { source, .. } | Self::WriteFile { source, .. } => Some(source),
-            Self::ParseToml { source, .. } => Some(source),
             Self::InvalidBrokerUri(err) => Some(err),
             Self::MissingFile { .. }
+            | Self::ParseToml { .. }
             | Self::EmptyField { .. }
             | Self::FieldTooLong { .. }
+            | Self::ConnectPacketTooLarge { .. }
             | Self::OutOfRange { .. } => None,
         }
     }
 }
 
 /// Validated device configuration ready for Rust source code generation.
+///
+/// Fields are private so post-validation invariants cannot be bypassed after parsing.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AppConfig {
-    /// WiFi station settings.
-    pub wifi: WifiConfig,
-    /// MQTT client settings.
-    pub mqtt: MqttConfig,
-    /// MQTT topic paths.
-    pub topics: TopicsConfig,
-    /// Display timezone and night-mode settings.
-    pub display: DisplayConfig,
+    wifi: WifiConfig,
+    mqtt: MqttConfig,
+    topics: TopicsConfig,
+    display: DisplayConfig,
+}
+
+impl AppConfig {
+    /// Returns validated WiFi station settings.
+    #[must_use]
+    pub fn wifi(&self) -> &WifiConfig {
+        &self.wifi
+    }
+
+    /// Returns validated MQTT client settings.
+    #[must_use]
+    pub fn mqtt(&self) -> &MqttConfig {
+        &self.mqtt
+    }
+
+    /// Returns validated MQTT topic paths.
+    #[must_use]
+    pub fn topics(&self) -> &TopicsConfig {
+        &self.topics
+    }
+
+    /// Returns validated local timezone and night-mode display settings.
+    #[must_use]
+    pub fn display(&self) -> &DisplayConfig {
+        &self.display
+    }
 }
 
 impl fmt::Debug for AppConfig {
@@ -182,10 +243,22 @@ impl fmt::Debug for AppConfig {
 /// Validated WiFi station configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WifiConfig {
-    /// WiFi SSID (1..=32 bytes).
-    pub ssid: String,
-    /// WiFi password (0..=64 bytes; empty selects open authentication).
-    pub password: String,
+    ssid: String,
+    password: String,
+}
+
+impl WifiConfig {
+    /// Returns the validated WiFi SSID (1..=32 bytes).
+    #[must_use]
+    pub fn ssid(&self) -> &str {
+        &self.ssid
+    }
+
+    /// Returns the validated WiFi password (0..=64 bytes; empty selects open auth).
+    #[must_use]
+    pub fn password(&self) -> &str {
+        &self.password
+    }
 }
 
 impl fmt::Debug for WifiConfig {
@@ -200,14 +273,36 @@ impl fmt::Debug for WifiConfig {
 /// Validated MQTT broker and client configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MqttConfig {
-    /// Broker URI (`mqtt://host[:port]`).
-    pub broker_uri: String,
-    /// Optional MQTT username (`None` when omitted or empty).
-    pub username: Option<String>,
-    /// Optional MQTT password (`None` when omitted or empty).
-    pub password: Option<String>,
-    /// Client ID prefix (1..=41 bytes; MAC suffix appended at runtime).
-    pub client_id: String,
+    broker_uri: String,
+    username: Option<String>,
+    password: Option<String>,
+    client_id: String,
+}
+
+impl MqttConfig {
+    /// Returns the validated broker URI (`mqtt://host[:port]`).
+    #[must_use]
+    pub fn broker_uri(&self) -> &str {
+        &self.broker_uri
+    }
+
+    /// Returns the optional MQTT username (`None` when omitted or empty).
+    #[must_use]
+    pub fn username(&self) -> Option<&str> {
+        self.username.as_deref()
+    }
+
+    /// Returns the optional MQTT password (`None` when omitted or empty).
+    #[must_use]
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
+    /// Returns the validated client ID prefix (1..=41 bytes; MAC suffix appended at runtime).
+    #[must_use]
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
 }
 
 impl fmt::Debug for MqttConfig {
@@ -224,27 +319,71 @@ impl fmt::Debug for MqttConfig {
 /// Validated MQTT topic paths for weather sensors and system clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicsConfig {
-    /// Outside temperature topic path.
-    pub temp_outside: String,
-    /// Inside temperature topic path.
-    pub temp_inside: String,
-    /// Relative humidity topic path.
-    pub humidity: String,
-    /// Ambient illuminance topic path.
-    pub illuminance: String,
-    /// System UTC date topic path (`YYYY-MM-DD`).
-    pub system_date: String,
-    /// System UTC time topic path (`HH:MM[:SS]`).
-    pub system_time: String,
+    temp_outside: String,
+    temp_inside: String,
+    humidity: String,
+    illuminance: String,
+    system_date: String,
+    system_time: String,
+}
+
+impl TopicsConfig {
+    /// Returns the outside temperature topic path.
+    #[must_use]
+    pub fn temp_outside(&self) -> &str {
+        &self.temp_outside
+    }
+
+    /// Returns the inside temperature topic path.
+    #[must_use]
+    pub fn temp_inside(&self) -> &str {
+        &self.temp_inside
+    }
+
+    /// Returns the relative humidity topic path.
+    #[must_use]
+    pub fn humidity(&self) -> &str {
+        &self.humidity
+    }
+
+    /// Returns the ambient illuminance topic path.
+    #[must_use]
+    pub fn illuminance(&self) -> &str {
+        &self.illuminance
+    }
+
+    /// Returns the system UTC date topic path (`YYYY-MM-DD`).
+    #[must_use]
+    pub fn system_date(&self) -> &str {
+        &self.system_date
+    }
+
+    /// Returns the system UTC time topic path (`HH:MM[:SS]`).
+    #[must_use]
+    pub fn system_time(&self) -> &str {
+        &self.system_time
+    }
 }
 
 /// Validated local timezone and night-mode display settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayConfig {
-    /// Local timezone offset from UTC in whole hours (`-12..=14`).
-    pub timezone_offset_hours: i8,
-    /// Local-time night-mode window (`0..=23` for start and end hours).
-    pub night_window: NightWindow,
+    timezone_offset_hours: i8,
+    night_window: NightWindow,
+}
+
+impl DisplayConfig {
+    /// Returns the local timezone offset from UTC in whole hours (`-12..=14`).
+    #[must_use]
+    pub const fn timezone_offset_hours(self) -> i8 {
+        self.timezone_offset_hours
+    }
+
+    /// Returns the validated local-time night-mode window (`0..=23`).
+    #[must_use]
+    pub const fn night_window(self) -> NightWindow {
+        self.night_window
+    }
 }
 
 #[derive(Deserialize)]
@@ -301,7 +440,7 @@ struct RawDisplayConfig {
 /// or numeric range constraints.
 pub fn parse_and_validate(raw_toml: &str) -> Result<AppConfig, ConfigError> {
     let raw: RawConfig =
-        toml::from_str(raw_toml).map_err(|source| ConfigError::ParseToml { path: None, source })?;
+        toml::from_str(raw_toml).map_err(|err| sanitize_toml_error(None, raw_toml, &err))?;
     validate_raw(raw)
 }
 
@@ -325,10 +464,8 @@ pub fn load_config_file(config_path: &Path) -> Result<AppConfig, ConfigError> {
         }
     })?;
 
-    let raw: RawConfig = toml::from_str(&raw_toml).map_err(|source| ConfigError::ParseToml {
-        path: Some(config_path.to_path_buf()),
-        source,
-    })?;
+    let raw: RawConfig = toml::from_str(&raw_toml)
+        .map_err(|err| sanitize_toml_error(Some(config_path.to_path_buf()), &raw_toml, &err))?;
     validate_raw(raw)
 }
 
@@ -471,6 +608,18 @@ fn validate_raw(raw: RawConfig) -> Result<AppConfig, ConfigError> {
         .and_then(normalize_credential)
         .map(str::to_owned);
 
+    let connect_bytes = connect_packet_len(
+        raw.mqtt.client_id.len(),
+        username.as_deref().map(str::len),
+        password.as_deref().map(str::len),
+    );
+    if connect_bytes > MQTT_PACKET_BUF_SIZE {
+        return Err(ConfigError::ConnectPacketTooLarge {
+            max_bytes: MQTT_PACKET_BUF_SIZE,
+            actual_bytes: connect_bytes,
+        });
+    }
+
     Ok(AppConfig {
         wifi: WifiConfig {
             ssid: raw.wifi.ssid,
@@ -525,6 +674,39 @@ fn validate_hour(field: &'static str, value: i32) -> Result<u8, ConfigError> {
         });
     }
     Ok(value as u8)
+}
+
+fn sanitize_toml_error(
+    path: Option<PathBuf>,
+    raw_toml: &str,
+    err: &toml::de::Error,
+) -> ConfigError {
+    let (line, column) = match err.span() {
+        Some(span) => {
+            let (line, col) = byte_offset_to_line_col(raw_toml, span.start);
+            (Some(line), Some(col))
+        }
+        None => (None, None),
+    };
+    ConfigError::ParseToml {
+        path,
+        line,
+        column,
+        message: err.message().to_owned(),
+    }
+}
+
+fn byte_offset_to_line_col(input: &str, byte_offset: usize) -> (usize, usize) {
+    let mut offset = byte_offset.min(input.len());
+    while offset > 0 && !input.is_char_boundary(offset) {
+        offset -= 1;
+    }
+
+    let prefix = &input[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let column = prefix[line_start..].chars().count() + 1;
+    (line, column)
 }
 
 fn format_option_str(value: Option<&str>) -> String {

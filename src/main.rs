@@ -11,6 +11,7 @@ mod input;
 mod led;
 mod net;
 mod state;
+mod storage;
 
 use embassy_executor::Spawner;
 use esp_backtrace as _;
@@ -22,13 +23,14 @@ use weather_core::sensors::SensorState;
 
 use crate::display::backlight::BacklightPwm;
 use crate::display::st7789::{DisplayPins, St7789Display};
-use crate::state::{RgbToggleSignal, SharedSensors, UiCommandChannel};
+use crate::state::{RgbToggleSignal, SharedSensors, TrendSaveSignal, UiCommandChannel};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 static SENSORS: SharedSensors = SharedSensors::new(SensorState::new());
 static UI_COMMANDS: UiCommandChannel = UiCommandChannel::new();
 static RGB_TOGGLE: RgbToggleSignal = RgbToggleSignal::new();
+static TREND_SAVE: TrendSaveSignal = TrendSaveSignal::new();
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
@@ -59,21 +61,33 @@ async fn main(spawner: Spawner) {
     });
     let backlight = BacklightPwm::new(peripherals.LEDC, peripherals.GPIO22);
 
-    // 3. Flush the initial placeholder frame completely before enabling boot 5% backlight.
+    // 3. Probe wear-leveled 256 KB flash trend partition and flush the initial placeholder frame
+    //    completely before enabling boot 5% backlight.
+    let (trend_persistence, pending_restore) =
+        storage::trend_flash::TrendPersistence::init(peripherals.FLASH);
     let night_window =
         NightWindow::try_new(config::NIGHT_MODE_START_HOUR, config::NIGHT_MODE_END_HOUR)
             .expect("night mode hours validated by build.rs");
-    let ui_hw = display::task::render_initial_frame(display, backlight, night_window);
+    let ui_hw = display::task::render_initial_frame(
+        display,
+        backlight,
+        night_window,
+        config::TIMEZONE_OFFSET_HOURS,
+        pending_restore,
+    );
 
-    // 4. Spawn button, RGB, and UI tasks immediately so controls work before WiFi connects.
+    // 4. Spawn button, RGB, UI, and flash-storage tasks immediately so controls work before WiFi connects.
     let button = input::button::init(peripherals.GPIO9);
     spawner.spawn(
         input::button::button_task(button, &UI_COMMANDS, &RGB_TOGGLE).expect("spawn button_task"),
     );
     spawner.spawn(led::rgb::rgb_task(rgb_led, &RGB_TOGGLE).expect("spawn rgb_task"));
     spawner.spawn(
-        display::task::ui_task(ui_hw, &SENSORS, &UI_COMMANDS, config::TIMEZONE_OFFSET_HOURS)
-            .expect("spawn ui_task"),
+        display::task::ui_task(ui_hw, &SENSORS, &UI_COMMANDS, &TREND_SAVE).expect("spawn ui_task"),
+    );
+    spawner.spawn(
+        storage::trend_flash::storage_task(trend_persistence, &TREND_SAVE)
+            .expect("spawn storage_task"),
     );
 
     // 5. Bring up WiFi STA, DHCPv4/TCP/DNS network stack, and MQTT client in the background.

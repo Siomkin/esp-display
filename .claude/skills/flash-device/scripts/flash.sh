@@ -5,6 +5,7 @@ set -euo pipefail
 CHIP="esp32c6"
 BAUD=460800
 FLASH_SIZE="8mb"
+PARTITION_TABLE="partitions.csv"
 ELF_REL="target/riscv32imac-unknown-none-elf/release/esp-weather-display"
 
 PORT=""
@@ -96,11 +97,17 @@ if [[ ! -f "$ELF_REL" ]]; then
   exit 1
 fi
 
+if [[ ! -f "$PARTITION_TABLE" ]]; then
+  echo "Partition table not found at $PARTITION_TABLE" >&2
+  exit 1
+fi
+
 espflash flash \
   --chip "$CHIP" \
   --port "$PORT" \
   --baud "$BAUD" \
   --flash-size "$FLASH_SIZE" \
+  --partition-table "$PARTITION_TABLE" \
   --non-interactive \
   --skip-update-check \
   "$ELF_REL"

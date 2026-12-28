@@ -60,6 +60,7 @@ pub struct TrendBuffer {
     head: usize,
     last_sample_ms: Option<u64>,
     revision: u64,
+    pending_fill_utc_minute: Option<i32>,
 }
 
 impl TrendBuffer {
@@ -71,6 +72,7 @@ impl TrendBuffer {
             head: 0,
             last_sample_ms: None,
             revision: 0,
+            pending_fill_utc_minute: None,
         }
     }
 
@@ -108,6 +110,7 @@ impl TrendBuffer {
     pub fn push(&mut self, sample: Option<i16>) {
         self.samples[self.head] = sample;
         self.head = (self.head + 1) % TREND_CAPACITY;
+        self.pending_fill_utc_minute = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -116,15 +119,39 @@ impl TrendBuffer {
         self.push(temp_c.and_then(temp_to_tenths));
     }
 
-    /// Captures the first valid sample immediately, then records one sample per minute.
+    /// Captures the first valid sample immediately, then records one sample per minute
+    /// on a drift-free cadence (without UTC-minute boundary awareness for restored slots).
+    ///
+    /// Prefer [`Self::poll_with_utc`] when a UTC minute timestamp is available.
+    pub fn poll(&mut self, temp_outside: Option<f32>, now_ms: u64) -> bool {
+        self.poll_with_utc(temp_outside, now_ms, None)
+    }
+
+    /// Captures the first valid sample immediately, then records one sample per minute
+    /// on a drift-free cadence.
     ///
     /// - Before the first valid reading arrives, returns `false` without pushing gaps.
     /// - On the first valid reading, immediately pushes it and starts the 1-minute cadence.
-    /// - Thereafter, whenever `now_ms - last_sample_ms >= TREND_PERIOD_MS`, pushes either
-    ///   the rounded reading or `None` (a gap) if the reading is missing/stale.
+    /// - After a UTC-first flash restore (`gap_minutes > 0` without a live reading), fills
+    ///   slot `TREND_CAPACITY - 1` in place ONLY while the same `now_utc_minute` associated
+    ///   with that restored slot remains active; if `now_utc_minute` has crossed into a later
+    ///   minute before the first live reading arrives, advances history by the elapsed UTC
+    ///   minutes and realigns the 1-minute cadence to `now_ms`.
+    /// - Thereafter, advances `last_sample_ms` by exact multiples of [`TREND_PERIOD_MS`]
+    ///   (`elapsed_periods = (now_ms - last_sample_ms) / TREND_PERIOD_MS`), inserting `None`
+    ///   gaps for any missed intervals (capped at [`TREND_CAPACITY`]) before recording the
+    ///   current sample.
+    /// - Once all 120 samples are `None`, emits `true` once on the transition to empty and
+    ///   suppresses subsequent `None` updates (returning `false` with no revision bump)
+    ///   until a valid reading arrives again.
     ///
-    /// Returns `true` if a new sample (or gap) was appended.
-    pub fn poll(&mut self, temp_outside: Option<f32>, now_ms: u64) -> bool {
+    /// Returns `true` if the buffer visibly changed and should be redrawn / persisted.
+    pub fn poll_with_utc(
+        &mut self,
+        temp_outside: Option<f32>,
+        now_ms: u64,
+        now_utc_minute: Option<i32>,
+    ) -> bool {
         match self.last_sample_ms {
             None => {
                 let Some(tenths) = temp_outside.and_then(temp_to_tenths) else {
@@ -135,14 +162,151 @@ impl TrendBuffer {
                 true
             }
             Some(prev_ms) => {
-                if now_ms.saturating_sub(prev_ms) < TREND_PERIOD_MS {
+                let elapsed_ms = now_ms.saturating_sub(prev_ms);
+                let current = temp_outside.and_then(temp_to_tenths);
+
+                // Resolve a pending UTC-first restored slot BEFORE entering the normal
+                // monotonic cadence, regardless of how much monotonic time elapsed.
+                if let Some(pending_utc) = self.pending_fill_utc_minute {
+                    if let Some(tenths) = current {
+                        if now_utc_minute == Some(pending_utc) {
+                            let newest_idx = (self.head + TREND_CAPACITY - 1) % TREND_CAPACITY;
+                            self.samples[newest_idx] = Some(tenths);
+                            self.pending_fill_utc_minute = None;
+                            if elapsed_ms >= TREND_PERIOD_MS {
+                                self.last_sample_ms = Some(now_ms);
+                            }
+                            self.revision = self.revision.wrapping_add(1);
+                            return true;
+                        }
+                        if let Some(now_utc) = now_utc_minute
+                            && now_utc > pending_utc
+                        {
+                            let utc_delta = u64::try_from(now_utc - pending_utc).unwrap_or(1);
+                            self.advance_missed_gaps(utc_delta - 1);
+                            self.push(Some(tenths));
+                            self.last_sample_ms = Some(now_ms);
+                            return true;
+                        }
+                        if elapsed_ms < TREND_PERIOD_MS {
+                            return false;
+                        }
+                    } else if elapsed_ms < TREND_PERIOD_MS {
+                        return false;
+                    } else if let Some(now_utc) = now_utc_minute
+                        && now_utc > pending_utc
+                    {
+                        let utc_delta = u64::try_from(now_utc - pending_utc).unwrap_or(1);
+                        self.pending_fill_utc_minute = None;
+                        self.last_sample_ms = Some(now_ms);
+                        if self.is_empty() {
+                            return false;
+                        }
+                        self.advance_missed_gaps(utc_delta - 1);
+                        self.push(None);
+                        return true;
+                    }
+                } else if elapsed_ms < TREND_PERIOD_MS {
                     return false;
                 }
-                self.push_celsius(temp_outside);
-                self.last_sample_ms = Some(now_ms);
+
+                self.pending_fill_utc_minute = None;
+
+                let elapsed_periods = elapsed_ms / TREND_PERIOD_MS;
+                let next_sample_ms =
+                    prev_ms.saturating_add(elapsed_periods.saturating_mul(TREND_PERIOD_MS));
+                self.last_sample_ms = Some(next_sample_ms);
+
+                let was_empty = self.is_empty();
+
+                if was_empty && current.is_none() {
+                    return false;
+                }
+
+                if elapsed_periods > 1 && !was_empty {
+                    self.advance_missed_gaps(elapsed_periods - 1);
+                }
+
+                self.push(current);
                 true
             }
         }
+    }
+
+    fn advance_missed_gaps(&mut self, missed_count: u64) {
+        if missed_count == 0 {
+            return;
+        }
+        let missed = usize::try_from(missed_count)
+            .unwrap_or(TREND_CAPACITY)
+            .min(TREND_CAPACITY);
+        if missed >= TREND_CAPACITY {
+            self.samples.fill(None);
+            self.head = 0;
+        } else {
+            for _ in 0..missed {
+                self.samples[self.head] = None;
+                self.head = (self.head + 1) % TREND_CAPACITY;
+            }
+        }
+    }
+
+    /// Returns all 120 slots in chronological order (`[0]` = oldest, `[119]` = newest).
+    #[must_use]
+    pub fn samples(&self) -> [Option<i16>; TREND_CAPACITY] {
+        let mut out = [None; TREND_CAPACITY];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.samples[(self.head + i) % TREND_CAPACITY];
+        }
+        out
+    }
+
+    /// Restores a previously persisted 120-minute sample snapshot shifted by `gap_minutes`.
+    ///
+    /// - Rejects and leaves `self` untouched (returning `false`) when `gap_minutes < 0`,
+    ///   `gap_minutes >= TREND_CAPACITY as i32`, or no saved `Some` samples survive the shift.
+    /// - When `gap_minutes == 0`, copies `saved_samples` verbatim.
+    /// - When `1 <= gap_minutes < TREND_CAPACITY`, shifts `saved_samples` left by
+    ///   `gap_minutes` (leaving trailing `None` gaps) and writes `current_temp` (when fresh
+    ///   and finite) into the newest slot (`TREND_CAPACITY - 1`). If `current_temp` is
+    ///   absent, binds slot `TREND_CAPACITY - 1` to `now_utc_minute` so an in-place fill is
+    ///   permitted only while `now_utc_minute` remains active.
+    ///
+    /// Marks the buffer started at `now_ms` and increments [`Self::revision`] on success.
+    pub fn reconcile_saved(
+        &mut self,
+        saved_samples: &[Option<i16>; TREND_CAPACITY],
+        gap_minutes: i32,
+        current_temp: Option<f32>,
+        now_ms: u64,
+        now_utc_minute: i32,
+    ) -> bool {
+        if gap_minutes < 0 || gap_minutes >= TREND_CAPACITY as i32 {
+            return false;
+        }
+        let gap = gap_minutes as usize;
+        if !saved_samples[gap..].iter().any(Option::is_some) {
+            return false;
+        }
+
+        let mut restored = [None; TREND_CAPACITY];
+        let keep = TREND_CAPACITY - gap;
+        restored[..keep].copy_from_slice(&saved_samples[gap..]);
+        let mut pending_fill_utc = None;
+        if gap > 0 {
+            if let Some(tenths) = current_temp.and_then(temp_to_tenths) {
+                restored[TREND_CAPACITY - 1] = Some(tenths);
+            } else {
+                pending_fill_utc = Some(now_utc_minute);
+            }
+        }
+
+        self.samples = restored;
+        self.head = 0;
+        self.last_sample_ms = Some(now_ms);
+        self.pending_fill_utc_minute = pending_fill_utc;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     /// Returns the sample at logical `index` (`0` = oldest, `119` = newest).
@@ -364,19 +528,19 @@ mod tests {
 
         // Edge indices and Y-inversion (higher temperature -> smaller y at top)
         assert_eq!(project_point(0, 200, range, w, h, TREND_PAD), (2, 2));
-        assert_eq!(project_point(0, 100, range, w, h, TREND_PAD), (2, 43));
+        assert_eq!(project_point(0, 100, range, w, h, TREND_PAD), (2, 41));
         assert_eq!(
             project_point(TREND_CAPACITY - 1, 200, range, w, h, TREND_PAD),
-            (172, 2)
+            (297, 2)
         );
         assert_eq!(
             project_point(TREND_CAPACITY - 1, 100, range, w, h, TREND_PAD),
-            (172, 43)
+            (297, 41)
         );
 
         // Midpoint value lands near vertical center
         let (_, mid_y) = project_point(60, 150, range, w, h, TREND_PAD);
-        assert!((21..=24).contains(&mid_y), "unexpected mid_y={mid_y}");
+        assert!((20..=23).contains(&mid_y), "unexpected mid_y={mid_y}");
 
         // Out-of-range values and indices clamp cleanly to the padded plot bounds
         assert_eq!(
@@ -392,7 +556,7 @@ mod tests {
             project_point(TREND_CAPACITY - 1, 150, range, w, h, TREND_PAD)
         );
 
-        // Every 4x4 sample dot [x-2..x+2, y-2..y+2] stays strictly inside 175x46
+        // Every 4x4 sample dot [x-2..x+2, y-2..y+2] stays strictly inside 300x44
         let mut prev_x = -1;
         for idx in 0..TREND_CAPACITY {
             for val in [i16::MIN, 90, 100, 150, 200, 250, i16::MAX] {
@@ -410,5 +574,262 @@ mod tests {
             assert!(x >= prev_x, "x must be monotonically non-decreasing");
             prev_x = x;
         }
+    }
+
+    #[test]
+    fn samples_returns_chronological_order_across_ring_wrap() {
+        let mut trend = TrendBuffer::new();
+        for i in 0..135_i16 {
+            trend.push(Some(i));
+        }
+        let ordered = trend.samples();
+        assert_eq!(ordered[0], Some(15));
+        assert_eq!(ordered[119], Some(134));
+    }
+
+    #[test]
+    fn reconcile_saved_handles_zero_positive_boundary_and_invalid_gaps() {
+        let mut saved = [None; TREND_CAPACITY];
+        saved[115] = Some(195);
+        saved[118] = Some(200);
+        saved[119] = Some(205);
+
+        // Gap 0: exact copy, started at now_ms, does not overwrite slot 119
+        let mut t0 = TrendBuffer::new();
+        assert!(t0.reconcile_saved(&saved, 0, Some(25.0), 10_000, 1_000));
+        assert!(t0.started());
+        assert_eq!(t0.revision(), 1);
+        assert_eq!(t0.samples(), saved);
+        assert!(!t0.poll(Some(25.0), 10_000 + TREND_PERIOD_MS - 1));
+
+        // Gap 1 with current_temp: shifts left by 1, places current_temp at slot 119
+        let mut t1 = TrendBuffer::new();
+        assert!(t1.reconcile_saved(&saved, 1, Some(21.0), 20_000, 1_001));
+        assert_eq!(t1.get(114), Some(Some(195)));
+        assert_eq!(t1.get(117), Some(Some(200)));
+        assert_eq!(t1.get(118), Some(Some(205)));
+        assert_eq!(t1.get(119), Some(Some(210)));
+
+        // Gap 5 with current_temp: 4 None gaps between old newest (114) and new newest (119)
+        let mut t5 = TrendBuffer::new();
+        assert!(t5.reconcile_saved(&saved, 5, Some(22.4), 30_000, 1_005));
+        assert_eq!(t5.get(110), Some(Some(195)));
+        assert_eq!(t5.get(113), Some(Some(200)));
+        assert_eq!(t5.get(114), Some(Some(205)));
+        for idx in 115..119 {
+            assert_eq!(t5.get(idx), Some(None));
+        }
+        assert_eq!(t5.get(119), Some(Some(224)));
+
+        // Gap 5 without current_temp: all 5 trailing slots are None
+        let mut t5_no_temp = TrendBuffer::new();
+        assert!(t5_no_temp.reconcile_saved(&saved, 5, None, 30_000, 1_005));
+        assert_eq!(t5_no_temp.get(114), Some(Some(205)));
+        for idx in 115..120 {
+            assert_eq!(t5_no_temp.get(idx), Some(None));
+        }
+
+        // Gap 119: newest saved sample lands at index 0
+        let mut t119 = TrendBuffer::new();
+        assert!(t119.reconcile_saved(&saved, 119, Some(18.0), 40_000, 1_119));
+        assert_eq!(t119.get(0), Some(Some(205)));
+        for idx in 1..119 {
+            assert_eq!(t119.get(idx), Some(None));
+        }
+        assert_eq!(t119.get(119), Some(Some(180)));
+
+        // Rejected cases leave buffer completely untouched
+        let mut untouched = TrendBuffer::new();
+        assert!(!untouched.reconcile_saved(&saved, -1, Some(20.0), 50_000, 999));
+        assert!(!untouched.reconcile_saved(&saved, 120, Some(20.0), 50_000, 1_120));
+        assert!(!untouched.reconcile_saved(&[None; TREND_CAPACITY], 0, Some(20.0), 50_000, 1_000));
+        assert!(!untouched.started());
+        assert_eq!(untouched.revision(), 0);
+        assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn outage_persists_empty_transition_once_then_suppresses_until_recovery() {
+        let mut trend = TrendBuffer::new();
+        let mut now = 0_u64;
+        assert!(trend.poll(Some(20.0), now));
+        assert_eq!(trend.sample_count(), 1);
+
+        // 119 minutes of None still contain the original sample at slot 0.
+        for _ in 0..119 {
+            now += TREND_PERIOD_MS;
+            assert!(trend.poll(None, now));
+        }
+        assert_eq!(trend.sample_count(), 1);
+        assert_eq!(trend.get(0), Some(Some(200)));
+
+        // 120th None minute evicts the final valid sample -> transitions to empty ONCE.
+        now += TREND_PERIOD_MS;
+        assert!(trend.poll(None, now));
+        assert!(trend.is_empty());
+        let empty_rev = trend.revision();
+
+        // Subsequent 200 minutes of None must return false and not bump revision.
+        for _ in 0..200 {
+            now += TREND_PERIOD_MS;
+            assert!(!trend.poll(None, now));
+            assert_eq!(trend.revision(), empty_rev);
+        }
+
+        // Sensor recovers -> resumes recording immediately on next minute tick.
+        now += TREND_PERIOD_MS;
+        assert!(trend.poll(Some(19.5), now));
+        assert_eq!(trend.sample_count(), 1);
+        assert_eq!(trend.get(TREND_CAPACITY - 1), Some(Some(195)));
+        assert_eq!(trend.revision(), empty_rev + 1);
+    }
+
+    #[test]
+    fn utc_first_reconcile_fills_slot_119_in_place_within_same_utc_minute() {
+        let mut saved = [None; TREND_CAPACITY];
+        saved[118] = Some(195);
+        saved[119] = Some(200);
+
+        let mut trend = TrendBuffer::new();
+        assert!(trend.reconcile_saved(&saved, 5, None, 1_000, 5));
+        let rev_after_restore = trend.revision();
+        assert_eq!(trend.get(114), Some(Some(200)));
+        assert_eq!(trend.get(119), Some(None));
+
+        // Still no temp at t=1.5s -> no change.
+        assert!(!trend.poll_with_utc(None, 1_500, Some(5)));
+        assert_eq!(trend.revision(), rev_after_restore);
+
+        // First live temp arrives at t=2s within the SAME UTC minute (5) -> fills slot 119 in-place.
+        assert!(trend.poll_with_utc(Some(21.0), 2_000, Some(5)));
+        assert_eq!(trend.revision(), rev_after_restore + 1);
+        assert_eq!(trend.get(113), Some(Some(195)));
+        assert_eq!(trend.get(114), Some(Some(200)));
+        assert_eq!(trend.get(118), Some(None));
+        assert_eq!(trend.get(119), Some(Some(210)));
+
+        // Second reading in the same minute does not overwrite or shift.
+        assert!(!trend.poll_with_utc(Some(22.0), 3_000, Some(5)));
+        assert_eq!(trend.get(119), Some(Some(210)));
+
+        // Next minute boundary (1_000 + 60_000) shifts normally.
+        assert!(trend.poll_with_utc(Some(22.0), 1_000 + TREND_PERIOD_MS, Some(6)));
+        assert_eq!(trend.get(118), Some(Some(210)));
+        assert_eq!(trend.get(119), Some(Some(220)));
+    }
+
+    #[test]
+    fn utc_first_reconcile_advances_history_when_minute_boundary_passes_before_live_temp() {
+        let mut saved = [None; TREND_CAPACITY];
+        saved[118] = Some(195);
+        saved[119] = Some(200);
+
+        let mut trend = TrendBuffer::new();
+        // Restored at 00:05:59 (utc_minute = 5, gap = 5 from saved utc_minute = 0).
+        assert!(trend.reconcile_saved(&saved, 5, None, 1_000, 5));
+        assert_eq!(trend.get(113), Some(Some(195)));
+        assert_eq!(trend.get(114), Some(Some(200)));
+        assert_eq!(trend.get(119), Some(None));
+
+        // 1 second later at 00:06:00 (utc_minute = 6), first live temp arrives -> must advance
+        // history by 1 slot instead of filling minute 5's slot in place.
+        assert!(trend.poll_with_utc(Some(21.0), 2_000, Some(6)));
+        assert_eq!(trend.get(112), Some(Some(195)));
+        assert_eq!(trend.get(113), Some(Some(200)));
+        assert_eq!(trend.get(114), Some(None));
+        assert_eq!(trend.get(118), Some(None));
+        assert_eq!(trend.get(119), Some(Some(210)));
+
+        // Cadence realigned to 2_000 (00:06:00): no duplicate push at 61_000 (00:06:59),
+        // pushes next minute at 62_000 (00:07:00).
+        assert!(!trend.poll_with_utc(Some(21.5), 61_000, Some(6)));
+        assert!(trend.poll_with_utc(Some(21.5), 62_000, Some(7)));
+        assert_eq!(trend.get(112), Some(Some(200)));
+        assert_eq!(trend.get(118), Some(Some(210)));
+        assert_eq!(trend.get(119), Some(Some(215)));
+    }
+
+    #[test]
+    fn utc_first_reconcile_resolves_utc_delta_even_after_sixty_seconds_elapsed() {
+        let mut saved = [None; TREND_CAPACITY];
+        saved[118] = Some(195);
+        saved[119] = Some(200);
+
+        // Delayed poll: restored at 00:05:59 (utc=5), first live temp arrives 61s later at 00:07:00 (utc=7).
+        let mut trend = TrendBuffer::new();
+        assert!(trend.reconcile_saved(&saved, 5, None, 1_000, 5));
+        assert_eq!(trend.get(114), Some(Some(200)));
+
+        assert!(trend.poll_with_utc(Some(21.0), 62_000, Some(7)));
+        assert_eq!(trend.get(111), Some(Some(195)));
+        assert_eq!(trend.get(112), Some(Some(200)));
+        assert_eq!(trend.get(113), Some(None));
+        assert_eq!(trend.get(118), Some(None));
+        assert_eq!(trend.get(119), Some(Some(210)));
+
+        // Drift-free cadence resumes from 62_000 -> next sample at 122_000 (utc=8).
+        assert!(!trend.poll_with_utc(Some(21.5), 121_999, Some(7)));
+        assert!(trend.poll_with_utc(Some(21.5), 122_000, Some(8)));
+        assert_eq!(trend.get(111), Some(Some(200)));
+        assert_eq!(trend.get(118), Some(Some(210)));
+        assert_eq!(trend.get(119), Some(Some(215)));
+    }
+
+    #[test]
+    fn jittered_one_hour_polling_has_zero_cumulative_drift() {
+        let mut trend = TrendBuffer::new();
+        let t0 = 5_000_u64;
+        assert!(trend.poll(Some(15.0), t0));
+
+        // Poll 60 consecutive minutes with +150ms..+450ms wake jitter each tick.
+        for minute in 1..=60_u64 {
+            let jitter = 150 + ((minute * 97) % 300);
+            let now = t0 + minute * TREND_PERIOD_MS + jitter;
+            assert!(
+                trend.poll(Some(15.0 + (minute as f32) * 0.1), now),
+                "expected sample at minute {minute}"
+            );
+        }
+        assert_eq!(trend.sample_count(), 61);
+
+        // Exact 61st minute with 0ms jitter must still trigger immediately (0 cumulative drift).
+        assert!(!trend.poll(Some(21.1), t0 + 61 * TREND_PERIOD_MS - 1));
+        assert!(trend.poll(Some(21.1), t0 + 61 * TREND_PERIOD_MS));
+        assert_eq!(trend.sample_count(), 62);
+        assert_eq!(trend.get(TREND_CAPACITY - 1), Some(Some(211)));
+    }
+
+    #[test]
+    fn stall_catch_up_inserts_missed_gaps_for_5_minute_and_200_minute_stalls() {
+        // 5-minute stall: 4 missed None gaps + current reading at slot 119.
+        let mut t5 = TrendBuffer::new();
+        assert!(t5.poll(Some(20.0), 10_000));
+        assert!(t5.poll(Some(21.5), 10_000 + 5 * TREND_PERIOD_MS + 250));
+        assert_eq!(t5.get(TREND_CAPACITY - 6), Some(Some(200)));
+        for idx in (TREND_CAPACITY - 5)..(TREND_CAPACITY - 1) {
+            assert_eq!(t5.get(idx), Some(None));
+        }
+        assert_eq!(t5.get(TREND_CAPACITY - 1), Some(Some(215)));
+        // Cadence stays aligned to 10_000 + 5 * 60_000 (not +250).
+        assert!(t5.poll(Some(21.6), 10_000 + 6 * TREND_PERIOD_MS));
+
+        // 200-minute stall with valid reading: evicts all prior data, keeps only current reading.
+        let mut t200 = TrendBuffer::new();
+        assert!(t200.poll(Some(18.0), 0));
+        assert!(t200.poll(Some(22.0), 200 * TREND_PERIOD_MS));
+        assert_eq!(t200.sample_count(), 1);
+        for idx in 0..(TREND_CAPACITY - 1) {
+            assert_eq!(t200.get(idx), Some(None));
+        }
+        assert_eq!(t200.get(TREND_CAPACITY - 1), Some(Some(220)));
+
+        // 200-minute stall with None: emits empty transition ONCE, then suppresses further Nones.
+        let mut t200_none = TrendBuffer::new();
+        assert!(t200_none.poll(Some(18.0), 0));
+        assert!(t200_none.poll(None, 200 * TREND_PERIOD_MS));
+        assert!(t200_none.is_empty());
+        let rev = t200_none.revision();
+        assert!(!t200_none.poll(None, 201 * TREND_PERIOD_MS));
+        assert_eq!(t200_none.revision(), rev);
     }
 }

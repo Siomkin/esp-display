@@ -5,6 +5,7 @@ use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use weather_core::sensors::SensorState;
+use weather_core::trend_store::SavedTrend;
 
 /// Shared sensor state written by `mqtt_task` and snapshotted by `ui_task`.
 pub type SharedSensors = Mutex<CriticalSectionRawMutex, SensorState>;
@@ -21,3 +22,8 @@ pub type UiCommandChannel = Channel<CriticalSectionRawMutex, UiCommand, 4>;
 
 /// Signal toggling the WS2812 RGB LED animation on long button press.
 pub type RgbToggleSignal = Signal<CriticalSectionRawMutex, ()>;
+
+/// Non-blocking signal delivering the latest trend snapshot from `ui_task` to `storage_task`.
+///
+/// `Signal` coalesces pending snapshots in O(1) without blocking the 1 Hz UI loop.
+pub type TrendSaveSignal = Signal<CriticalSectionRawMutex, SavedTrend>;

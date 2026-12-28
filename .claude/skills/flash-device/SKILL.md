@@ -37,7 +37,7 @@ Prerequisites: `rustup target add riscv32imac-unknown-none-elf`, `espflash` (`br
 - Builds the Rust `no_std` firmware natively via `cargo build --release` for `riscv32imac-unknown-none-elf`
   (outputs `target/riscv32imac-unknown-none-elf/release/esp-weather-display`).
 - Flashes the Waveshare ESP32-C6-LCD-1.47 (8 MB flash) at 460800 baud with
-  `espflash flash --chip esp32c6 --port PORT --baud 460800 --flash-size 8mb --non-interactive`.
+  `espflash flash --chip esp32c6 --port PORT --baud 460800 --flash-size 8mb --partition-table partitions.csv --non-interactive`.
 - `--monitor` resets via RTS and reads 115200 baud serial output for N seconds using `pyserial`
   (via local `python3` or `uvx --with pyserial python`), tolerating USB-Serial/JTAG re-enumeration.
   Never run interactive `espflash monitor` from an agent.

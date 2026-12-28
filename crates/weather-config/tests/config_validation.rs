@@ -9,7 +9,7 @@ use weather_config::{
     AppConfig, ConfigError, DEFAULT_CONFIG_PATH, EXAMPLE_CONFIG_PATH, MAX_WIFI_PASSWORD_LEN,
     MAX_WIFI_SSID_LEN, compile_config_file, load_config_file, parse_and_validate,
 };
-use weather_core::mqtt::MAX_CLIENT_ID_PREFIX_LEN;
+use weather_core::mqtt::{MAX_CLIENT_ID_PREFIX_LEN, MQTT_PACKET_BUF_SIZE, connect_packet_len};
 use weather_core::sensors::MAX_TOPIC_LEN;
 
 // Pin Send + Sync + 'static on public types and errors.
@@ -53,15 +53,19 @@ fn example_config_parses_validates_and_generates_expected_constants() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/app_config.toml.example");
     let cfg = load_config_file(&example_path).expect("example config must parse and validate");
 
-    assert_eq!(cfg.wifi.ssid, "YourWiFiSSID");
-    assert_eq!(cfg.wifi.password, "YourPassword");
-    assert_eq!(cfg.mqtt.broker_uri, "mqtt://192.168.1.100:1883");
-    assert_eq!(cfg.mqtt.username, None);
-    assert_eq!(cfg.mqtt.password, None);
-    assert_eq!(cfg.mqtt.client_id, "wirenboard");
-    assert_eq!(cfg.display.timezone_offset_hours, 3);
-    assert_eq!(cfg.display.night_window.start_hour(), 22);
-    assert_eq!(cfg.display.night_window.end_hour(), 8);
+    assert_eq!(cfg.wifi().ssid(), "YourWiFiSSID");
+    assert_eq!(cfg.wifi().password(), "YourPassword");
+    assert_eq!(cfg.mqtt().broker_uri(), "mqtt://192.168.1.100:1883");
+    assert_eq!(cfg.mqtt().username(), None);
+    assert_eq!(cfg.mqtt().password(), None);
+    assert_eq!(cfg.mqtt().client_id(), "wirenboard");
+    assert_eq!(
+        cfg.topics().temp_outside(),
+        "/devices/outside-sensor/controls/temperature"
+    );
+    assert_eq!(cfg.display().timezone_offset_hours(), 3);
+    assert_eq!(cfg.display().night_window().start_hour(), 22);
+    assert_eq!(cfg.display().night_window().end_hour(), 8);
 
     let src = cfg.generate_rust_source();
     assert!(src.contains("pub const WIFI_SSID: &str = \"YourWiFiSSID\";"));
@@ -124,8 +128,16 @@ fn missing_file_diagnostic_mentions_example_and_default_paths() {
 #[test]
 fn rejects_malformed_toml_and_unknown_fields() {
     let malformed = parse_and_validate("[wifi\nssid = \"abc\"").expect_err("malformed TOML");
-    assert!(matches!(malformed, ConfigError::ParseToml { .. }));
-    assert!(malformed.source().is_some());
+    assert!(matches!(
+        malformed,
+        ConfigError::ParseToml {
+            path: None,
+            line: Some(1),
+            column: Some(_),
+            ref message,
+        } if !message.is_empty()
+    ));
+    assert!(malformed.source().is_none());
 
     // Unknown top-level section
     let mut top_unknown = base_toml();
@@ -192,7 +204,7 @@ fn enforces_exact_wifi_ssid_and_password_byte_bounds_without_leaking_password() 
     // Password: empty allowed (open network), 64B accepted, 65B rejected without leaking secret
     let open_cfg = parse_and_validate(&base_toml().replacen("TestPassword123", "", 1))
         .expect("empty WiFi password must be allowed");
-    assert_eq!(open_cfg.wifi.password, "");
+    assert_eq!(open_cfg.wifi().password(), "");
 
     let pass_64 = "p".repeat(MAX_WIFI_PASSWORD_LEN);
     assert!(parse_and_validate(&base_toml().replacen("TestPassword123", &pass_64, 1)).is_ok());
@@ -332,7 +344,7 @@ fn enforces_timezone_and_night_mode_range_bounds() {
             1,
         );
         let cfg = parse_and_validate(&toml).expect("valid timezone offset");
-        assert_eq!(cfg.display.timezone_offset_hours, tz as i8);
+        assert_eq!(cfg.display().timezone_offset_hours(), tz as i8);
     }
 
     for bad_tz in [-13, 15] {
@@ -361,8 +373,8 @@ fn enforces_timezone_and_night_mode_range_bounds() {
         assert_eq!(
             parse_and_validate(&start_toml)
                 .unwrap()
-                .display
-                .night_window
+                .display()
+                .night_window()
                 .start_hour(),
             hour as u8
         );
@@ -375,8 +387,8 @@ fn enforces_timezone_and_night_mode_range_bounds() {
         assert_eq!(
             parse_and_validate(&end_toml)
                 .unwrap()
-                .display
-                .night_window
+                .display()
+                .night_window()
                 .end_hour(),
             hour as u8
         );
@@ -485,24 +497,24 @@ night_mode_start_hour = 22
 night_mode_end_hour = 8
 "#;
     let cfg_omitted = parse_and_validate(omitted).unwrap();
-    assert_eq!(cfg_omitted.mqtt.username, None);
-    assert_eq!(cfg_omitted.mqtt.password, None);
+    assert_eq!(cfg_omitted.mqtt().username(), None);
+    assert_eq!(cfg_omitted.mqtt().password(), None);
     let src_omitted = cfg_omitted.generate_rust_source();
     assert!(src_omitted.contains("pub const MQTT_USERNAME: Option<&str> = None;"));
     assert!(src_omitted.contains("pub const MQTT_PASSWORD: Option<&str> = None;"));
 
     // Empty strings -> None
     let cfg_empty = parse_and_validate(&base_toml()).unwrap();
-    assert_eq!(cfg_empty.mqtt.username, None);
-    assert_eq!(cfg_empty.mqtt.password, None);
+    assert_eq!(cfg_empty.mqtt().username(), None);
+    assert_eq!(cfg_empty.mqtt().password(), None);
 
     // Non-empty strings -> Some(...)
     let with_creds = base_toml()
         .replacen("username = \"\"", "username = \"station\"", 1)
         .replacen("password = \"\"", "password = \"secret!\"", 1);
     let cfg_creds = parse_and_validate(&with_creds).unwrap();
-    assert_eq!(cfg_creds.mqtt.username.as_deref(), Some("station"));
-    assert_eq!(cfg_creds.mqtt.password.as_deref(), Some("secret!"));
+    assert_eq!(cfg_creds.mqtt().username(), Some("station"));
+    assert_eq!(cfg_creds.mqtt().password(), Some("secret!"));
     let src_creds = cfg_creds.generate_rust_source();
     assert!(src_creds.contains("pub const MQTT_USERNAME: Option<&str> = Some(\"station\");"));
     assert!(src_creds.contains("pub const MQTT_PASSWORD: Option<&str> = Some(\"secret!\");"));
@@ -541,4 +553,124 @@ night_mode_end_hour = 0
     assert!(src.contains(r#"pub const WIFI_PASSWORD: &str = "p@ss\"word\\123";"#));
     assert!(src.contains(r#"pub const MQTT_USERNAME: Option<&str> = Some("user\"name\\1");"#));
     assert!(src.contains(r#"pub const MQTT_PASSWORD: Option<&str> = Some("pw\\\"end");"#));
+}
+
+#[test]
+fn toml_parse_errors_never_leak_secrets_in_display_or_debug() {
+    let secret = "S3cr3t_P@ss_MustNeverAppearInLogs_991";
+    let broken_toml = format!(
+        "[wifi]\nssid = \"TestWiFi\"\npassword = \"{secret}\n\n[mqtt]\nbroker_uri = \"mqtt://192.168.1.100:1883\"\nclient_id = \"wirenboard\"\n"
+    );
+
+    // Direct string parsing
+    let str_err = parse_and_validate(&broken_toml).expect_err("unterminated quote must fail");
+    assert!(matches!(
+        str_err,
+        ConfigError::ParseToml {
+            path: None,
+            line: Some(3),
+            column: Some(_),
+            ..
+        }
+    ));
+    let str_display = str_err.to_string();
+    let str_debug = format!("{str_err:?}");
+    assert!(
+        str_display.contains("line 3, column"),
+        "expected line/column in {str_display:?}"
+    );
+    assert!(
+        !str_display.contains(secret),
+        "secret leaked in Display: {str_display}"
+    );
+    assert!(
+        !str_debug.contains(secret),
+        "secret leaked in Debug: {str_debug}"
+    );
+
+    // File-backed parsing must preserve filename + line/column without leaking secret
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_file = std::env::temp_dir().join(format!("secret_leak_test_{nonce}.toml"));
+    fs::write(&tmp_file, &broken_toml).expect("write temp config");
+    let file_err = load_config_file(&tmp_file).expect_err("unterminated quote in file must fail");
+    let _ = fs::remove_file(&tmp_file);
+
+    let file_display = file_err.to_string();
+    let file_debug = format!("{file_err:?}");
+    assert!(
+        file_display.contains("secret_leak_test_"),
+        "expected filename in {file_display:?}"
+    );
+    assert!(
+        file_display.contains("line 3, column"),
+        "expected line/column in {file_display:?}"
+    );
+    assert!(
+        !file_display.contains(secret),
+        "secret leaked in file Display: {file_display}"
+    );
+    assert!(
+        !file_debug.contains(secret),
+        "secret leaked in file Debug: {file_debug}"
+    );
+}
+
+#[test]
+fn enforces_mqtt_connect_packet_budget_without_leaking_credentials() {
+    // Fixed client_id = "wirenboard" (10 bytes + 7B MAC suffix = 17B) + 10B username.
+    // Find the exact password byte length that lands on MQTT_PACKET_BUF_SIZE (including
+    // the 2-byte MQTT remaining-length varint for packets > 127 B).
+    let exact_pass_len = (1..=MQTT_PACKET_BUF_SIZE)
+        .find(|&len| {
+            connect_packet_len("wirenboard".len(), Some(10), Some(len)) == MQTT_PACKET_BUF_SIZE
+        })
+        .expect("exact boundary password length must exist");
+    assert_eq!(
+        connect_packet_len("wirenboard".len(), Some(10), Some(exact_pass_len)),
+        MQTT_PACKET_BUF_SIZE
+    );
+
+    let user = "u".repeat(10);
+    let fit_pass = "p".repeat(exact_pass_len);
+    let fit_toml = base_toml()
+        .replacen("username = \"\"", &format!("username = \"{user}\""), 1)
+        .replacen("password = \"\"", &format!("password = \"{fit_pass}\""), 1);
+    assert!(
+        parse_and_validate(&fit_toml).is_ok(),
+        "CONNECT packet at exact buffer limit ({MQTT_PACKET_BUF_SIZE} B) must succeed"
+    );
+
+    let secret_marker = "OversizedMqttPasswordSecret_777";
+    let over_pass = format!(
+        "{secret_marker}{}",
+        "p".repeat(exact_pass_len + 1 - secret_marker.len())
+    );
+    assert_eq!(over_pass.len(), exact_pass_len + 1);
+
+    let over_toml = base_toml()
+        .replacen("username = \"\"", &format!("username = \"{user}\""), 1)
+        .replacen("password = \"\"", &format!("password = \"{over_pass}\""), 1);
+    let err = parse_and_validate(&over_toml)
+        .expect_err("CONNECT packet exceeding firmware buffer must fail");
+    assert!(matches!(
+        err,
+        ConfigError::ConnectPacketTooLarge {
+            max_bytes,
+            actual_bytes,
+        } if max_bytes == MQTT_PACKET_BUF_SIZE && actual_bytes == MQTT_PACKET_BUF_SIZE + 1
+    ));
+
+    let display_msg = err.to_string();
+    let debug_msg = format!("{err:?}");
+    assert!(
+        !display_msg.contains(secret_marker),
+        "MQTT password leaked in Display: {display_msg}"
+    );
+    assert!(
+        !debug_msg.contains(secret_marker),
+        "MQTT password leaked in Debug: {debug_msg}"
+    );
 }

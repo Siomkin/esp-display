@@ -1,8 +1,8 @@
 //! WiFi STA manager (`esp-radio`) and `embassy-net` DHCPv4/TCP/DNS runner.
 
 use embassy_futures::select::{Either, select};
-use embassy_net::{Config as NetConfig, Runner, Stack, StackResources};
-use embassy_time::{Duration, Timer};
+use embassy_net::{Config as NetConfig, DhcpConfig, Runner, Stack, StackResources};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::peripherals::WIFI;
 use esp_hal::rng::Rng;
 use esp_radio::wifi::{
@@ -10,12 +10,21 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use static_cell::StaticCell;
-use weather_core::wifi::reconnect_delay_ms;
+use weather_core::wifi::{
+    DHCP_TIMEOUT_MS, WIFI_CONNECT_TIMEOUT_MS, WIFI_DISCONNECT_TIMEOUT_MS, reconnect_delay_ms,
+};
 
 use crate::config;
 
 /// Number of `embassy-net` sockets: DHCPv4 + DNS + MQTT TCP + 1 spare.
 const MAX_SOCKETS: usize = 4;
+
+/// DHCPv4 DISCOVER retry interval in seconds (overrides `smoltcp`'s 10 s default so a dropped
+/// initial frame right after WPA2 association recovers quickly).
+const DHCP_DISCOVER_TIMEOUT_SECS: u64 = 2;
+
+/// Initial DHCPv4 REQUEST retry interval in seconds (overrides `smoltcp`'s 5 s default).
+const DHCP_INITIAL_REQUEST_TIMEOUT_SECS: u64 = 2;
 
 static NET_RESOURCES: StaticCell<StackResources<MAX_SOCKETS>> = StaticCell::new();
 
@@ -72,13 +81,15 @@ pub fn init(wifi_peripheral: WIFI<'static>) -> WifiStack {
     let rng = Rng::new();
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
 
+    let mut dhcp_cfg = DhcpConfig::default();
+    dhcp_cfg.retry_config.discover_timeout =
+        core::time::Duration::from_secs(DHCP_DISCOVER_TIMEOUT_SECS).into();
+    dhcp_cfg.retry_config.initial_request_timeout =
+        core::time::Duration::from_secs(DHCP_INITIAL_REQUEST_TIMEOUT_SECS).into();
+
     let resources = NET_RESOURCES.init(StackResources::new());
-    let (stack, runner) = embassy_net::new(
-        sta_interface,
-        NetConfig::dhcpv4(Default::default()),
-        resources,
-        seed,
-    );
+    let (stack, runner) =
+        embassy_net::new(sta_interface, NetConfig::dhcpv4(dhcp_cfg), resources, seed);
 
     log::info!(
         "WiFi: initialized STA MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -112,24 +123,37 @@ pub async fn wifi_task(mut controller: WifiController<'static>, stack: Stack<'st
     loop {
         log::info!("WiFi: connecting to SSID '{}'...", config::WIFI_SSID);
 
-        match controller.connect_async().await {
-            Ok(info) => {
+        match with_timeout(
+            Duration::from_millis(WIFI_CONNECT_TIMEOUT_MS),
+            controller.connect_async(),
+        )
+        .await
+        {
+            Ok(Ok(info)) => {
                 log::info!(
-                    "WiFi: associated (ch={}, auth={:?})",
+                    "WiFi: associated (ch={}, auth={:?}, t={} ms)",
                     info.channel,
-                    info.authmode
+                    info.authmode,
+                    Instant::now().as_millis()
                 );
 
-                match select(
-                    stack.wait_config_up(),
-                    controller.wait_for_disconnect_async(),
+                match with_timeout(
+                    Duration::from_millis(DHCP_TIMEOUT_MS),
+                    select(
+                        stack.wait_config_up(),
+                        controller.wait_for_disconnect_async(),
+                    ),
                 )
                 .await
                 {
-                    Either::First(()) => {
+                    Ok(Either::First(())) => {
                         retry_count = 0;
                         if let Some(cfg) = stack.config_v4() {
-                            log::info!("WiFi: acquired IPv4 {}", cfg.address);
+                            log::info!(
+                                "WiFi: acquired IPv4 {} (t={} ms)",
+                                cfg.address,
+                                Instant::now().as_millis()
+                            );
                         }
 
                         match controller.wait_for_disconnect_async().await {
@@ -141,7 +165,7 @@ pub async fn wifi_task(mut controller: WifiController<'static>, stack: Stack<'st
                             }
                         }
                     }
-                    Either::Second(res) => match res {
+                    Ok(Either::Second(res)) => match res {
                         Ok(disc) => {
                             log::warn!(
                                 "WiFi: disconnected before IPv4 lease (reason={:?})",
@@ -152,10 +176,29 @@ pub async fn wifi_task(mut controller: WifiController<'static>, stack: Stack<'st
                             log::warn!("WiFi: disconnect wait error ({:?})", err);
                         }
                     },
+                    Err(_) => {
+                        log::warn!("WiFi: DHCPv4 lease timed out; disconnecting to retry");
+                        let _ = with_timeout(
+                            Duration::from_millis(WIFI_DISCONNECT_TIMEOUT_MS),
+                            controller.disconnect_async(),
+                        )
+                        .await;
+                    }
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 log::warn!("WiFi: connect attempt failed ({:?})", err);
+            }
+            Err(_) => {
+                log::warn!(
+                    "WiFi: connect attempt timed out after {} ms; disconnecting to retry",
+                    WIFI_CONNECT_TIMEOUT_MS
+                );
+                let _ = with_timeout(
+                    Duration::from_millis(WIFI_DISCONNECT_TIMEOUT_MS),
+                    controller.disconnect_async(),
+                )
+                .await;
             }
         }
 

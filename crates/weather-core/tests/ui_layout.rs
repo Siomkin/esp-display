@@ -1,8 +1,8 @@
 //! Host glyph-bounds rendering tests verifying zero clipping across all UI regions.
 //!
-//! Uses the exact production `u8g2-fonts` `_tf` typefaces, region dimensions, and baseline
-//! anchors from `weather_core::layout` to catch any text overflow or missing glyphs
-//! (including U+00B0 `°`) on the host without needing hardware.
+//! Uses the exact production 2-tier `u8g2-fonts` `_tf` typefaces (`logisoso38_tf` and
+//! `logisoso24_tf`), region dimensions, and baseline anchors from `weather_core::layout`
+//! to catch any text overflow or missing glyphs (including U+00B0 `°`) on the host.
 
 use core::convert::Infallible;
 
@@ -18,10 +18,12 @@ use weather_core::layout::{
 };
 use weather_core::sensors::{HUMIDITY_PLACEHOLDER, ILLUMINANCE_PLACEHOLDER, TEMP_PLACEHOLDER};
 
+// Keep these 2-tier font bindings in lockstep with `crates/weather-ui/src/lib.rs`
+// (`FONT_LARGE` = `u8g2_font_logisoso38_tf`, `FONT_SECONDARY` = `u8g2_font_logisoso24_tf`).
+// `weather-core` intentionally has zero runtime font dependencies, so this host test
+// mirrors the exact production typefaces to verify zero glyph clipping on the host.
 const FONT_LARGE: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso38_tf>();
-const FONT_ILLUM: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso28_tf>();
-const FONT_INSIDE: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso24_tf>();
-const FONT_SMALL: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso18_tf>();
+const FONT_SECONDARY: FontRenderer = FontRenderer::new::<fonts::u8g2_font_logisoso24_tf>();
 
 struct BoundsCheckingTarget {
     width: i32,
@@ -123,8 +125,16 @@ fn date_region_fits_placeholders_and_worst_case_strings() {
         REGION_DATE,
         ANCHOR_DATE,
         HorizontalAlignment::Left,
-        &FONT_SMALL,
-        &["MON, 15 JAN", "WED, 28 SEP", DATE_PLACEHOLDER],
+        &FONT_SECONDARY,
+        &[
+            "MON, 15 JAN",
+            "WED, 28 SEP",
+            "WED, 28 MAY",
+            "WED, 28 AUG",
+            "THU, 28 NOV",
+            "SAT, 28 DEC",
+            DATE_PLACEHOLDER,
+        ],
     );
 }
 
@@ -147,7 +157,7 @@ fn inside_temp_region_fits_placeholders_and_worst_case_strings() {
         REGION_TEMP_IN,
         ANCHOR_TEMP_IN,
         HorizontalAlignment::Right,
-        &FONT_INSIDE,
+        &FONT_SECONDARY,
         &["22.1°C", "-25.5°C", "100.0°C", TEMP_PLACEHOLDER],
     );
 }
@@ -159,7 +169,7 @@ fn humidity_region_fits_placeholders_and_worst_case_strings() {
         REGION_HUMIDITY,
         ANCHOR_HUMIDITY,
         HorizontalAlignment::Left,
-        &FONT_SMALL,
+        &FONT_SECONDARY,
         &["Hum: 57%", "Hum: 100%", HUMIDITY_PLACEHOLDER],
     );
 }
@@ -171,13 +181,13 @@ fn illuminance_region_fits_placeholders_and_worst_case_strings() {
         REGION_ILLUMINANCE,
         ANCHOR_ILLUMINANCE,
         HorizontalAlignment::Right,
-        &FONT_ILLUM,
+        &FONT_SECONDARY,
         &["1234 lx", "99999 lx", ILLUMINANCE_PLACEHOLDER],
     );
 }
 
 #[test]
-fn degree_symbol_glyph_is_present_in_temperature_fonts() {
+fn degree_symbol_glyph_is_present_in_both_font_tiers() {
     assert_renders_within_bounds(
         "DEGREE_LARGE",
         REGION_TEMP_OUT,
@@ -187,11 +197,11 @@ fn degree_symbol_glyph_is_present_in_temperature_fonts() {
         &["°"],
     );
     assert_renders_within_bounds(
-        "DEGREE_INSIDE",
+        "DEGREE_SECONDARY",
         REGION_TEMP_IN,
         ANCHOR_TEMP_IN,
         HorizontalAlignment::Right,
-        &FONT_INSIDE,
+        &FONT_SECONDARY,
         &["°"],
     );
 }

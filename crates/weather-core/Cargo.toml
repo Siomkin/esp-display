@@ -1,8 +1,12 @@
 [package]
 name = "weather-core"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 description = "Pure no_std domain logic for the ESP32-C6 weather station"
+
+[lints]
+workspace = true
 
 [dependencies]
 

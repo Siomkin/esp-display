@@ -15,6 +15,13 @@ pub const SCRATCH_PIXELS: usize = 8_192;
 /// Trend plot inset padding on all four sides to leave room for half of each 4×4 sample dot.
 pub const TREND_PAD: i32 = 2;
 
+/// Horizontal strip width in pixels used to flush the full-width trend chart within
+/// [`SCRATCH_PIXELS`].
+pub const TREND_STRIP_WIDTH: u32 = 150;
+
+/// Number of horizontal strips composing [`REGION_TREND`] (`2 × 150 = 300 px`).
+pub const TREND_STRIP_COUNT: usize = 2;
+
 /// Axis-aligned rectangle in display pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RegionRect {
@@ -99,26 +106,36 @@ impl Anchor {
     }
 }
 
-/// Top-left local time region (`134×46`, 6,164 px).
-pub const REGION_TIME: RegionRect = RegionRect::new(10, 8, 134, 46);
+/// Row 1 left: local time region (`134×46`, 6,164 px, shared baseline `y = 50`).
+pub const REGION_TIME: RegionRect = RegionRect::new(10, 6, 134, 46);
 
-/// Top-right outside temperature region (`164×46`, 7,544 px).
-pub const REGION_TEMP_OUT: RegionRect = RegionRect::new(146, 8, 164, 46);
+/// Row 1 right: outside temperature region (`164×46`, 7,544 px, shared baseline `y = 50`).
+pub const REGION_TEMP_OUT: RegionRect = RegionRect::new(146, 6, 164, 46);
 
-/// Upper-left date region (`166×26`, 4,316 px).
-pub const REGION_DATE: RegionRect = RegionRect::new(14, 58, 166, 26);
+/// Row 2 left: date region (`182×30`, 5,460 px, shared baseline `y = 84`).
+pub const REGION_DATE: RegionRect = RegionRect::new(10, 56, 182, 30);
 
-/// Upper-right inside temperature region (`122×30`, 3,660 px).
-pub const REGION_TEMP_IN: RegionRect = RegionRect::new(188, 64, 122, 30);
+/// Row 2 right: inside temperature region (`114×30`, 3,420 px, shared baseline `y = 84`).
+pub const REGION_TEMP_IN: RegionRect = RegionRect::new(196, 56, 114, 30);
 
-/// Middle-left 2-hour outside temperature trend region (`175×46`, 8,050 px — largest region).
-pub const REGION_TREND: RegionRect = RegionRect::new(10, 88, 175, 46);
+/// Row 3 full-width: 2-hour outside temperature trend (`300×44`, flushed as 2 × `150×44` strips).
+pub const REGION_TREND: RegionRect = RegionRect::new(10, 90, 300, 44);
 
-/// Bottom-left relative humidity region (`136×25`, 3,400 px).
-pub const REGION_HUMIDITY: RegionRect = RegionRect::new(10, 143, 136, 25);
+/// Row 4 left: relative humidity region (`156×30`, 4,680 px, shared baseline `y = 166`).
+pub const REGION_HUMIDITY: RegionRect = RegionRect::new(10, 138, 156, 30);
 
-/// Bottom-right ambient illuminance region (`160×33`, 5,280 px).
-pub const REGION_ILLUMINANCE: RegionRect = RegionRect::new(150, 135, 160, 33);
+/// Row 4 right: ambient illuminance region (`140×30`, 4,200 px, shared baseline `y = 166`).
+pub const REGION_ILLUMINANCE: RegionRect = RegionRect::new(170, 138, 140, 30);
+
+/// All six single-flush text label regions.
+pub const TEXT_REGIONS: [RegionRect; 6] = [
+    REGION_TIME,
+    REGION_TEMP_OUT,
+    REGION_DATE,
+    REGION_TEMP_IN,
+    REGION_HUMIDITY,
+    REGION_ILLUMINANCE,
+];
 
 /// All seven dirty-tracked screen regions in top-to-bottom order.
 pub const ALL_REGIONS: [RegionRect; 7] = [
@@ -131,42 +148,91 @@ pub const ALL_REGIONS: [RegionRect; 7] = [
     REGION_ILLUMINANCE,
 ];
 
-/// Left-aligned baseline anchor for [`REGION_TIME`].
+/// Left-aligned baseline anchor for [`REGION_TIME`] (screen baseline `y = 50`).
 pub const ANCHOR_TIME: Anchor = Anchor::new(0, 44);
 
-/// Left-aligned baseline anchor for [`REGION_DATE`].
-pub const ANCHOR_DATE: Anchor = Anchor::new(0, 20);
+/// Left-aligned baseline anchor for [`REGION_DATE`] (screen baseline `y = 84`).
+pub const ANCHOR_DATE: Anchor = Anchor::new(0, 28);
 
-/// Right-aligned baseline anchor for [`REGION_TEMP_OUT`].
+/// Right-aligned baseline anchor for [`REGION_TEMP_OUT`] (screen baseline `y = 50`).
 pub const ANCHOR_TEMP_OUT: Anchor = Anchor::new(REGION_TEMP_OUT.width as i32 - 1, 44);
 
-/// Right-aligned baseline anchor for [`REGION_TEMP_IN`].
+/// Right-aligned baseline anchor for [`REGION_TEMP_IN`] (screen baseline `y = 84`).
 pub const ANCHOR_TEMP_IN: Anchor = Anchor::new(REGION_TEMP_IN.width as i32 - 1, 28);
 
-/// Left-aligned baseline anchor for [`REGION_HUMIDITY`].
-pub const ANCHOR_HUMIDITY: Anchor = Anchor::new(0, 20);
+/// Left-aligned baseline anchor for [`REGION_HUMIDITY`] (screen baseline `y = 166`).
+pub const ANCHOR_HUMIDITY: Anchor = Anchor::new(0, 28);
 
-/// Right-aligned baseline anchor for [`REGION_ILLUMINANCE`].
-pub const ANCHOR_ILLUMINANCE: Anchor = Anchor::new(REGION_ILLUMINANCE.width as i32 - 1, 30);
+/// Right-aligned baseline anchor for [`REGION_ILLUMINANCE`] (screen baseline `y = 166`).
+pub const ANCHOR_ILLUMINANCE: Anchor = Anchor::new(REGION_ILLUMINANCE.width as i32 - 1, 28);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn all_seven_regions_fit_within_display_and_scratch_buffer() {
+    fn all_seven_regions_fit_within_display_and_scratch_budgets() {
         assert_eq!(ALL_REGIONS.len(), 7);
         for (i, region) in ALL_REGIONS.iter().enumerate() {
             assert!(
                 region.fits_in_display(),
                 "region {i} ({region:?}) exceeds {DISPLAY_WIDTH}x{DISPLAY_HEIGHT}"
             );
+        }
+
+        for (i, region) in TEXT_REGIONS.iter().enumerate() {
             assert!(
                 region.area() <= SCRATCH_PIXELS,
-                "region {i} area {} exceeds SCRATCH_PIXELS ({SCRATCH_PIXELS})",
+                "text region {i} area {} exceeds SCRATCH_PIXELS ({SCRATCH_PIXELS})",
                 region.area()
             );
         }
+
+        assert_eq!(
+            TREND_STRIP_WIDTH * (TREND_STRIP_COUNT as u32),
+            REGION_TREND.width,
+            "trend strips must cover REGION_TREND width evenly"
+        );
+        let strip_area = (TREND_STRIP_WIDTH as usize) * (REGION_TREND.height as usize);
+        assert!(
+            strip_area <= SCRATCH_PIXELS,
+            "trend strip area {strip_area} exceeds SCRATCH_PIXELS ({SCRATCH_PIXELS})"
+        );
+    }
+
+    #[test]
+    fn outer_margins_and_row_baselines_are_aligned() {
+        // Strict x=10 left margin and right=310 right margin across all rows.
+        for left in [REGION_TIME, REGION_DATE, REGION_TREND, REGION_HUMIDITY] {
+            assert_eq!(left.x, 10, "left edge must be 10 for {left:?}");
+        }
+        for right in [
+            REGION_TEMP_OUT,
+            REGION_TEMP_IN,
+            REGION_TREND,
+            REGION_ILLUMINANCE,
+        ] {
+            assert_eq!(right.right(), 310, "right edge must be 310 for {right:?}");
+        }
+
+        // Uniform 4 px vertical gaps between consecutive rows.
+        assert_eq!(REGION_DATE.y - REGION_TIME.bottom(), 4);
+        assert_eq!(REGION_TREND.y - REGION_DATE.bottom(), 4);
+        assert_eq!(REGION_HUMIDITY.y - REGION_TREND.bottom(), 4);
+
+        // Shared baselines on each paired text row.
+        assert_eq!(
+            REGION_TIME.y + ANCHOR_TIME.y,
+            REGION_TEMP_OUT.y + ANCHOR_TEMP_OUT.y
+        );
+        assert_eq!(
+            REGION_DATE.y + ANCHOR_DATE.y,
+            REGION_TEMP_IN.y + ANCHOR_TEMP_IN.y
+        );
+        assert_eq!(
+            REGION_HUMIDITY.y + ANCHOR_HUMIDITY.y,
+            REGION_ILLUMINANCE.y + ANCHOR_ILLUMINANCE.y
+        );
     }
 
     #[test]
